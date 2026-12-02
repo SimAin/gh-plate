@@ -18,6 +18,38 @@ from plate.core.text import compact_text
 
 from .model import normalize_status, strip_emoji
 
+# ``ActivityFields`` is everything the human-move signal reads off an issue
+# (D17): its opening post and latest comments, plus each linked PR's last
+# commit, review and comment — the same three activity sources D11 reads off a
+# PR. The Issues search and the board query both spread it, so staleness reads
+# the same however an issue reached the view. GraphQL fragments are per
+# document, so each query string carries its own copy of this text.
+#
+# Five issue comments, not one: a single bot comment (a stale-bot nudge, a CI
+# report) would otherwise hide the human comment beneath it, and the issue
+# would read as old as its opening post. The linked PRs keep D11's
+# ``last: 1``: they have three sources between them, and any deeper nesting
+# multiplies across up to ten PRs per issue. ``totalCount`` rides along for
+# the Cmt column.
+_ACTIVITY_FRAGMENT = """
+fragment ActivityFields on Issue {
+  createdAt
+  author { login __typename }
+  comments(last: 5) {
+    totalCount
+    nodes { createdAt author { login __typename } }
+  }
+  closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {
+    nodes {
+      number state isDraft
+      commits(last: 1) { nodes { commit { committedDate author { user { login } } } } }
+      reviews(last: 1) { nodes { submittedAt author { login __typename } } }
+      comments(last: 1) { nodes { createdAt author { login __typename } } }
+    }
+  }
+}
+"""
+
 # One repo-wide query, filtered to the current user server-side. Sub-issue
 # fields (``parent``, ``subIssuesSummary``) are GraphQL-only — they are not in
 # the ``gh issue list --json`` REST field set — which is why this is GraphQL
@@ -53,8 +85,11 @@ from .model import normalize_status, strip_emoji
 # "fix in flight" signal — the PRs linked to an issue, with state + draft flag.
 # It is fetched only on owned issues, not on context ancestors, which carry no
 # PR marker. ``includeClosedPrs: true`` deliberately returns closed/merged PRs
-# too so the renderer can distinguish a live fix from a landed or dead one.
-ISSUE_QUERY = """
+# too so the renderer can distinguish a live fix from a landed or dead one. It
+# lives in ``ActivityFields`` (above) with the issue's comments.
+ISSUE_QUERY = (
+    _ACTIVITY_FRAGMENT
+    + """
 fragment NodeFields on Issue {
   number
   title
@@ -71,12 +106,9 @@ query($q: String!, $pageSize: Int!, $endCursor: String) {
     nodes {
       ... on Issue {
         ...NodeFields
+        ...ActivityFields
         labels(first: 10) { totalCount nodes { name } }
-        comments { totalCount }
         assignees(first: 10) { nodes { login } }
-        closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {
-          nodes { number state isDraft }
-        }
         parent {
           ...NodeFields
           parent {
@@ -89,6 +121,7 @@ query($q: String!, $pageSize: Int!, $endCursor: String) {
   }
 }
 """
+)
 
 
 def _search_issues(
@@ -147,9 +180,11 @@ def owner_search_query(
     is done, and its issues are not live work for an owner-wide "what needs
     attention" view. ``sort:updated-desc`` makes the result deterministic and,
     when the owner has more issues than fit in one page or under ``--limit``,
-    ensures truncation drops the *least* recently active issues rather than
-    an arbitrary subset — matching the tool's active-first ethos everywhere
-    else (D1, D6).
+    drops the least recently *updated* rather than an arbitrary subset. It is
+    the nearest the search API gets to the active-first ethos (D1, D6): the
+    human move staleness reads (D17) is not a field anything can sort on, so an
+    issue kept fresh only by its linked PR's commits sorts late here and is
+    among the first dropped.
     """
     qualifier = "org" if owner_type == "organization" else "user"
     query_str = f"{qualifier}:{owner} is:issue is:open archived:false sort:updated-desc"
@@ -202,7 +237,7 @@ def _sprint_query(
     owner_lit = json.dumps(owner)
     status_lit = json.dumps(status_field)
     sprint_lit = json.dumps(sprint_field)
-    return f"""
+    return f"""{_ACTIVITY_FRAGMENT}
 query($q: String!, $endCursor: String) {{
   viewer {{ login }}
   {root}(login: {owner_lit}) {{
@@ -217,12 +252,9 @@ query($q: String!, $endCursor: String) {{
               repository {{ nameWithOwner }}
               assignees(first: 10) {{ nodes {{ login }} }}
               labels(first: 10) {{ totalCount nodes {{ name }} }}
-              comments {{ totalCount }}
+              ...ActivityFields
               subIssuesSummary {{ total completed }}
               parent {{ number }}
-              closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {{
-                nodes {{ number state isDraft }}
-              }}
             }}
           }}
           status: fieldValueByName(name: {status_lit}) {{

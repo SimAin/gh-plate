@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from plate.core.activity import connection_nodes, is_bot_actor
 from plate.core.render import truncate
 from plate.core.text import compact_text, parse_timestamp
 
@@ -124,15 +125,6 @@ class PrSummary:
     your_move: int
 
 
-def connection_nodes(value: Any) -> list[dict[str, Any]]:
-    """The node dicts of a GraphQL connection ({"nodes": [...]}) or plain list."""
-    if isinstance(value, dict):
-        value = value.get("nodes")
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, dict)]
-
-
 def clean_title(title: Any, max_length: int = 50) -> str:
     """A one-line title cut to ``max_length`` display columns.
 
@@ -187,26 +179,6 @@ def i_approved(pr: dict[str, Any], current_login: str | None) -> bool:
         if login == current_login and review.get("state") == "APPROVED":
             return True
     return False
-
-
-def is_bot_actor(author: Any) -> bool:
-    """Whether an ``author``/actor dict is a bot.
-
-    Detection uses GitHub's own author type plus the two login conventions
-    bots appear under (`app/name` from gh, `name[bot]` from the REST side),
-    so Renovate, github-actions, pre-commit-ci etc. all get the same
-    treatment Dependabot did — and a human named "dependabotfan" does not.
-    """
-    if not isinstance(author, dict):
-        return False
-    login = author.get("login")
-    if not isinstance(login, str) or not login:
-        return False
-    return (
-        author.get("__typename") == "Bot"
-        or login.startswith("app/")
-        or login.endswith("[bot]")
-    )
 
 
 def bot_name(pr: dict[str, Any]) -> str | None:

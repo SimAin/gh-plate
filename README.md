@@ -90,8 +90,8 @@ beneath its parent. An ancestor that *isn't* assigned to you is still shown,
 **dimmed** with a `·`, so a child never floats parentless (ancestors are
 followed three levels up; a deeper tree loses its topmost ones). Groups are ordered
 **active-subtree first** — the cluster you're working in now rises as a whole
-unit (it floats by its most recently touched issue), while long-untouched
-clusters sink intact to the bottom.
+unit (it floats by the most recent human move anywhere beneath it), while
+clusters nobody has moved in a long time sink intact to the bottom.
 
 In a terminal that supports OSC-8 hyperlinks, each `#number` is clickable and
 opens the issue on GitHub. Links depend only on stdout being a terminal —
@@ -101,8 +101,8 @@ Colour is reserved for one thing: the health of an issue that's yours.
 
 | Glyph | State | Meaning |
 | --- | --- | --- |
-| `✓` green | active | updated within `--stale-days` (default 14) |
-| `•` gold | stale | not updated past `--stale-days` |
+| `✓` green | active | a human moved it within `--stale-days` (default 14) |
+| `•` gold | stale | no human move in `--stale-days` |
 | `·` dim | context | an ancestor not assigned to you, shown for structure |
 
 A **second glyph** beside the health glyph shows whether a pull request links the
@@ -120,9 +120,14 @@ In `--format markdown` the marker carries the PR number and state word
 
 The other columns carry the detail (for your own issues; blank on context rows):
 
-- **Age** — time since last update (`3d`, `4w`, `5mo`, `2y`), rose once stale.
-  It counts whole elapsed days, not calendar days, so an update made late
-  yesterday can still read `0d`.
+- **Age** — time since the last *human* move (`3d`, `4w`, `5mo`, `2y`), rose
+  once stale. A move is the issue's opening post, a comment, or a commit,
+  review or comment on a PR linked to it — so an issue whose fix is in flight
+  stays fresh with no discussion on it. Bot activity never counts, and neither
+  do relabelling, reassigning or edits. An issue only bots have touched falls
+  back to its last update. Issues sort freshest-first on the same figure. It
+  counts whole elapsed days, not calendar days, so a move made late yesterday
+  can still read `0d`.
 - **Labels** — the raw label set, dimmed, `:emoji:` shortcodes stripped. Whole
   labels are packed into the column with a `+N` count for any that don't fit
   (e.g. `security +1`), so it stays a clean context indicator. `--format
@@ -433,8 +438,10 @@ alias to get the literal back.
   (`showing N of M`) rather than silently presenting a partial table. Use
   `--mine` or `--repo` to narrow.
 - **`--limit` is global** across the whole owner (not per repo). Results are
-  sorted most-recently-active first, so truncating by `--limit` keeps the issues
-  that were touched most recently; a truncation note reports the count.
+  sorted most-recently-updated first, so truncating by `--limit` keeps the
+  issues GitHub saw updated most recently — not quite the **Age** column's
+  human move, which the search API has no field to sort on; a truncation note
+  reports the count.
 
 ## Machine-readable output (`--format json`)
 
@@ -483,8 +490,10 @@ present, null when it doesn't apply to the view:
   `parent_number` and `depth`, which together rebuild the tree, plus a `group`
   (`yours` / `others` / `unassigned`) in the sprint view. A fetched row carries
   its full `assignees` list; a `context: true` row is an ancestor pulled in
-  only to draw the tree (`mine` is false, `assignees` and `labels` are empty),
-  so filter on `context == false` when counting your work. `data.prs` is the
+  only to draw the tree (`mine` is false, `assignees` and `labels` are empty,
+  `age_days` is null — an ancestor is fetched without activity fields, so it has
+  no human move to report), so filter on `context == false` when counting your
+  work. `data.prs` is the
   rows with a `summary` beside them: in the repo view in the table's order
   (yours, to review, the rest); in the owner view grouped by repo, most
   recently active first, in fetch order within each — the terminal owner

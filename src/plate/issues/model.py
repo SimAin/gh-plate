@@ -7,8 +7,8 @@ consumes is produced by :mod:`plate.issues.github`.
 The "yours" slice renders as a **tree**: every issue assigned to you is a node,
 shown beneath its parent. Ancestors that are *not* assigned to you are still
 materialised as context nodes (rendered dimmed) so a child never floats
-parentless. Ordering is *active-first by subtree* — a group sorts by the most
-recently touched issue anywhere beneath it, so the cluster you are working in
+parentless. Ordering is *active-first by subtree* — a subtree sorts by the
+most recent human move anywhere beneath it, so the cluster you are working in
 now rises as a whole unit and stale clusters sink intact.
 
 Scope note: every *owned* node is assigned to you, hence always owned, so the
@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from plate.core.activity import connection_nodes, latest_human_event
 from plate.core.jsonout import plain
 from plate.core.text import compact_text, parse_timestamp
 
@@ -87,6 +88,11 @@ class IssueRow:
     ``assignees`` is the issue's assignee logins as fetched; it is ``[]`` for
     a context ancestor (the queries don't fetch them there) or when the issue
     genuinely has none.
+
+    ``age_days`` is days since the last human move (see
+    :func:`human_move_days`) — the one figure behind the Age column, staleness,
+    and active-first ordering. It is ``None`` on a context ancestor, which has
+    no human move to measure.
     """
 
     repo: str
@@ -128,6 +134,49 @@ def age_in_days(updated_at: Any, now: datetime | None) -> int | None:
     if updated is None:
         return None
     return max(0, (now - updated).days)
+
+
+def _activity_candidates(issue: dict[str, Any]) -> list[tuple[Any, Any]]:
+    """Every ``(timestamp, author)`` the human-move signal weighs for ``issue``.
+
+    The issue's opening post and latest comments, plus each linked PR's last
+    commit, review and comment — what the fetch layer's ``ActivityFields``
+    fragment requests. Every linked PR counts whatever its state: a PR merged
+    yesterday is a human move on the issue it fixes, and the merged-but-still-
+    open nudge is the linked-PR marker's job, not staleness's.
+    """
+    candidates: list[tuple[Any, Any]] = [(issue.get("createdAt"), issue.get("author"))]
+    for node in connection_nodes(issue.get("comments")):
+        candidates.append((node.get("createdAt"), node.get("author")))
+    for pr in connection_nodes(issue.get("closedByPullRequestsReferences")):
+        for node in connection_nodes(pr.get("commits")):
+            commit = node.get("commit")
+            if not isinstance(commit, dict):
+                continue
+            author = commit.get("author")
+            user = author.get("user") if isinstance(author, dict) else None
+            candidates.append((commit.get("committedDate"), user))
+        for node in connection_nodes(pr.get("reviews")):
+            candidates.append((node.get("submittedAt"), node.get("author")))
+        for node in connection_nodes(pr.get("comments")):
+            candidates.append((node.get("createdAt"), node.get("author")))
+    return candidates
+
+
+def human_move_days(issue: dict[str, Any], now: datetime | None) -> int | None:
+    """Days since the last human move on ``issue`` (D17).
+
+    Falls back to ``updatedAt`` only when nothing human is visible at all — a
+    bot-opened issue with only bots commenting. That is the same accepted hole
+    D11 leaves for bot-only PRs. Label churn, assignment and body edits never
+    count: they bump ``updatedAt`` without anyone moving the work.
+    """
+    latest = latest_human_event(_activity_candidates(issue))
+    if latest is None:
+        return age_in_days(issue.get("updatedAt"), now)
+    if now is None:
+        return None
+    return max(0, (now - latest).days)
 
 
 def strip_emoji_shortcodes(name: str) -> str:
@@ -291,10 +340,13 @@ def _row_from_issue(
     ``context=True, mine=False``, the fetched path ``context=False`` with ``mine``
     computed by :func:`build_index`. Structure-only context rows carry no
     labels/comments/PR/assignee data — none of it is fetched for them, and none
-    is the signal a dimmed context node is meant to show.
+    is the signal a dimmed context node is meant to show. Nor do they carry an
+    age: fetched without activity fields, their only date is ``updatedAt``,
+    which a sub-issue changing bumps — mixed into :func:`build_forest`'s
+    subtree minimum, it would float every context-headed cluster.
     """
     repo = _repo_of(issue, default_repo)
-    age = age_in_days(issue.get("updatedAt"), now)
+    age = None if context else human_move_days(issue, now)
     sub_total, sub_completed = _sub_summary(issue)
     pr_state, pr_number = (None, None) if context else dominant_pr(issue)
     return IssueRow(
@@ -446,8 +498,8 @@ def build_forest(index: dict[IssueKey, IssueRow]) -> list[TreeNode]:
     age anywhere in the subtree, ascending, ties broken by the full
     ``(repo, number)`` key. This floats the cluster you are working in now to
     the top as a whole unit, while stale clusters sink intact. A node with no
-    age (missing timestamp) contributes nothing, so a subtree of only undated
-    nodes sorts last.
+    age (a context ancestor, or a missing timestamp) contributes nothing, so a
+    subtree of only undated nodes sorts last.
     """
     children: dict[IssueKey, list[IssueKey]] = {}
     roots: list[IssueKey] = []
@@ -512,7 +564,7 @@ def group_by_repo(index: dict[IssueKey, IssueRow]) -> list[tuple[str, list[TreeN
     building per-partition is safe and simple.
 
     Sections are ordered most-recently-active first: ascending by the minimum
-    ``age_days`` across *all* of a repo's rows (mirroring the ``NO_AGE``
+    ``age_days`` among a repo's dated rows (mirroring the ``NO_AGE``
     sentinel :func:`build_forest` uses, so a repo with no datable activity at
     all sorts last), ties broken alphabetically by repo name.
     """
@@ -678,7 +730,7 @@ def build_sprint_view(
         if repo_name != repo:
             continue
         assignees = _assignees(content)
-        age = age_in_days(content.get("updatedAt"), now)
+        age = human_move_days(content, now)
         sub_total, sub_completed = _sub_summary(content)
         pr_state, pr_number = dominant_pr(content)
         rows.append(

@@ -71,7 +71,7 @@ def _add_issues_flags(parser: argparse.ArgumentParser) -> None:
         type=_positive_int,
         default=DEFAULT_STALE_DAYS,
         help=(
-            "Flag an issue stale when not updated in this many days. "
+            "Flag an issue stale when no human has moved it in this many days. "
             f"Defaults to {DEFAULT_STALE_DAYS}."
         ),
     )

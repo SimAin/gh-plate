@@ -103,6 +103,15 @@ def test_sprint_query_requests_viewer_login() -> None:
     assert "viewer { login }" in query
 
 
+def test_both_issue_queries_read_the_same_activity_fields() -> None:
+    # Staleness must read the same however an issue reached the view (D17):
+    # the search and the board query each define and spread one shared fragment.
+    board = github._sprint_query("an-org", "organization", 2, "Iteration", "Status")
+    for query in (github.ISSUE_QUERY, board):
+        assert query.count("fragment ActivityFields on Issue") == 1
+        assert query.count("...ActivityFields") == 1
+
+
 def test_sprint_query_uses_user_root() -> None:
     query = github._sprint_query("a-user", "user", 5, "Sprint", "Column")
     assert 'user(login: "a-user")' in query

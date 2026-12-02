@@ -493,6 +493,65 @@ when an existing key changes meaning or disappears, never for additions.
 
 ---
 
+## D17 — Issue staleness anchors on the last human move, as PR staleness does (D11)
+
+**Decision:** An issue's `Age` column, its stale glyph and its active-first
+ordering all read one figure: days since its last **human move**. For an
+issue, a move is its opening post, a comment on it, or activity on a linked PR
+— that PR's last commit, review or comment, the three activity sources D11
+reads off a PR. Every linked PR counts, whatever its state. Bot actors never
+count, and neither do relabelling, reassigning or edits. An issue with nothing
+human visible (bot-opened, only bots commenting) falls back to `updatedAt`, as
+a bot-only PR does under D11. The Issues search and the sprint board query read
+all of this through one shared `ActivityFields` fragment, so every issue view
+gives the same answer.
+
+**Why:** D11 moved PR staleness off `updatedAt` because it "bumps on label
+churn and is directionless", and none of that reasoning depended on the item
+being a PR. Left alone, `stale` meant two different things in one tool: a bot
+relabelling a 40-day-old, undiscussed issue made it read active, while the
+same bump on a PR changed nothing. On a live owner view of 80 open issues when
+this was written, 26 read younger under `updatedAt` than under their last
+human move, by up to 79 days.
+
+**The issue-shaped parts:** issues have no commits or reviews of their own, so
+the PR definition does not transfer whole. Three choices fill the gap:
+
+- **The opening post counts.** Without it, an undiscussed issue with no linked
+  PR has no human move at all and falls back to `updatedAt` — the very
+  bot-relabel case this decision exists to fix. GitHub presents the issue body
+  as the first entry in its conversation, much as a PR always has a first
+  commit under D11.
+- **Linked-PR activity counts.** An issue whose fix someone pushed to today is
+  not stale, even with no word on the issue itself. Rejected: comment-only
+  (cheaper, but calls actively-fixed issues stale), and human timeline events
+  such as assignment, reopening and labels (D11 already rejected
+  `timelineItems` as heavy for marginal coverage, and label churn is the noise
+  being removed).
+- **Five issue comments, not one.** With `last: 1`, a single bot comment (a
+  stale-bot nudge, a CI report) hides the human reply beneath it. Linked PRs
+  keep D11's `last: 1` per source, because nesting multiplies across up to ten
+  PRs per issue.
+
+**Consequence:** `is_bot_actor` and `connection_nodes` move from
+`plate.prs.model` into a new `plate.core.activity` beside `latest_human_event`
+(D8-legitimate: shared infra that both domains need, not a view change). Both
+issue queries gain the issue's `createdAt` and `author`, five comment nodes,
+and three `last: 1` connections on each linked PR — still one round trip,
+heavier per page. Issue `Age` changes meaning from "since last update" to
+"since last human move", and with it the tree's active-first order and the
+owner view's section order. Context ancestors are fetched without activity
+fields, so they now carry no age at all (`age_days: null` in `--format json`)
+rather than an `updatedAt` figure. Their `updatedAt` bumps whenever a
+sub-issue changes, and folded into a subtree's minimum it floated every
+context-headed cluster. No `Last` column is added, unlike D11: issues have no
+whose-move direction to show, and column load on narrow terminals is still an
+open question. **Known caveats, accepted:** an issue whose five latest
+comments are all bots reads as old as its last visible human move;
+`committedDate` survives rebases with old dates (as in D11).
+
+---
+
 ## Standing decisions carried from the architecture discussion
 
 - **Standalone, not a shared package.** The GraphQL fetch layer is specific enough
