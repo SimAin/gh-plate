@@ -208,41 +208,44 @@ def age_in_days(pr: dict[str, Any], now: datetime | None) -> int | None:
 
 # --- last-activity channels -----------------------------------------------
 #
-# One trailing (timestamp, login) event per channel. Bot actors are skipped;
-# an event with no actor login counts as activity but claims no direction.
+# The latest *human* (timestamp, login) event per channel, walked back from
+# the newest of the five fetched nodes. Not the newest node alone: one bot
+# event on top would empty the channel and send `Last` to an older one, so the
+# PR would read older the day after a person worked on it. An event with no
+# actor login counts as activity but claims no direction; a channel is empty
+# only when every node is a bot.
 
 
 def _last_commit_event(pr: dict[str, Any]) -> tuple[str, str | None] | None:
-    commits = connection_nodes(pr.get("commits"))
-    commit = commits[0].get("commit") if commits else None
-    if not isinstance(commit, dict):
-        return None
-    date = commit.get("committedDate")
-    if not isinstance(date, str) or not date:
-        return None
-    author = commit.get("author")
-    user = author.get("user") if isinstance(author, dict) else None
-    if is_bot_actor(user):
-        return None
-    login = user.get("login") if isinstance(user, dict) else None
-    return date, login if isinstance(login, str) and login else None
+    for node in reversed(connection_nodes(pr.get("commits"))):
+        commit = node.get("commit")
+        if not isinstance(commit, dict):
+            continue
+        date = commit.get("committedDate")
+        if not isinstance(date, str) or not date:
+            continue
+        author = commit.get("author")
+        user = author.get("user") if isinstance(author, dict) else None
+        if is_bot_actor(user):
+            continue
+        login = user.get("login") if isinstance(user, dict) else None
+        return date, login if isinstance(login, str) and login else None
+    return None
 
 
 def _last_actor_event(
     pr: dict[str, Any], connection: str, timestamp_field: str
 ) -> tuple[str, str | None] | None:
-    nodes = connection_nodes(pr.get(connection))
-    if not nodes:
-        return None
-    node = nodes[0]
-    date = node.get(timestamp_field)
-    if not isinstance(date, str) or not date:
-        return None
-    author = node.get("author")
-    if is_bot_actor(author):
-        return None
-    login = author.get("login") if isinstance(author, dict) else None
-    return date, login if isinstance(login, str) and login else None
+    for node in reversed(connection_nodes(pr.get(connection))):
+        date = node.get(timestamp_field)
+        if not isinstance(date, str) or not date:
+            continue
+        author = node.get("author")
+        if is_bot_actor(author):
+            continue
+        login = author.get("login") if isinstance(author, dict) else None
+        return date, login if isinstance(login, str) and login else None
+    return None
 
 
 def last_human_activity(
@@ -357,10 +360,12 @@ def check_state(pr: dict[str, Any]) -> str:
     """Map GitHub's own status-check rollup to none/failure/pending/success.
 
     The rollup state on the head commit is the exact verdict the GitHub UI
-    shows, so no client-side aggregation of individual checks is needed.
+    shows, so no client-side aggregation of individual checks is needed. The
+    window is five commits oldest-first, so the head is the *last* of them;
+    reading the first reports a superseded commit's verdict.
     """
     commits = connection_nodes(pr.get("commits"))
-    commit = commits[0].get("commit") if commits else None
+    commit = commits[-1].get("commit") if commits else None
     rollup = commit.get("statusCheckRollup") if isinstance(commit, dict) else None
     state = rollup.get("state") if isinstance(rollup, dict) else None
     if state in ("FAILURE", "ERROR"):

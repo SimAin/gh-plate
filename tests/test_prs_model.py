@@ -13,6 +13,9 @@ from typing import Any
 
 from plate.prs import model
 
+HUMAN = {"login": "alice", "__typename": "User"}
+BOT = {"login": "some-ci[bot]", "__typename": "Bot"}
+
 
 def pr(
     number: int,
@@ -33,21 +36,66 @@ def pr(
     last_comment: tuple[str, str] | None = None,
     review_author_type: str = "User",
     comment_author_type: str = "User",
+    commit_events: list[tuple[str, str | None]] | None = None,
+    review_events: list[tuple[str, dict[str, object]]] | None = None,
+    comment_events: list[tuple[str, dict[str, object]]] | None = None,
 ) -> dict[str, object]:
     """A PR node in the GraphQL shape the fetch layer produces.
 
     ``last_commit``/``last_review``/``last_comment`` are ``(timestamp, login)``
-    pairs for the trailing event per channel. A ``last_commit`` login of None
+    pairs for a channel holding one event; a ``last_commit`` login of None
     models a commit with no linked GitHub user.
+
+    ``commit_events``/``review_events``/``comment_events`` give a channel its
+    whole window instead, **oldest first**, as ``last: 5`` returns it. Commits
+    name their author by bare login (the query selects no ``__typename``
+    there); reviews and comments take an actor dict, so ``HUMAN`` and ``BOT``
+    can be mixed in one window.
     """
-    commit: dict[str, object] = {
-        "statusCheckRollup": {"state": rollup} if rollup else None
-    }
-    if last_commit:
-        commit["committedDate"] = last_commit[0]
-        commit["author"] = {
-            "user": {"login": last_commit[1]} if last_commit[1] else None
+    commit_window = (
+        commit_events
+        if commit_events is not None
+        else [last_commit]
+        if last_commit
+        else []
+    )
+    commit_nodes: list[dict[str, object]] = [
+        {
+            "commit": {
+                "committedDate": timestamp,
+                "author": {"user": {"login": login} if login else None},
+            }
         }
+        for timestamp, login in commit_window
+    ] or [{"commit": {}}]
+    # The rollup rides on the head commit — the last node, as GitHub returns it.
+    head = commit_nodes[-1]["commit"]
+    assert isinstance(head, dict)
+    head["statusCheckRollup"] = {"state": rollup} if rollup else None
+    review_window = (
+        review_events
+        if review_events is not None
+        else [
+            (
+                last_review[0],
+                {"login": last_review[1], "__typename": review_author_type},
+            )
+        ]
+        if last_review
+        else []
+    )
+    comment_window = (
+        comment_events
+        if comment_events is not None
+        else [
+            (
+                last_comment[0],
+                {"login": last_comment[1], "__typename": comment_author_type},
+            )
+        ]
+        if last_comment
+        else []
+    )
     return {
         "number": number,
         "url": f"https://github.com/acme/widget/pull/{number}",
@@ -64,31 +112,17 @@ def pr(
         "totalCommentsCount": comments,
         "reviews": {
             "nodes": [
-                {
-                    "submittedAt": last_review[0],
-                    "author": {
-                        "login": last_review[1],
-                        "__typename": review_author_type,
-                    },
-                }
+                {"submittedAt": timestamp, "author": actor}
+                for timestamp, actor in review_window
             ]
-            if last_review
-            else []
         },
         "comments": {
             "nodes": [
-                {
-                    "createdAt": last_comment[0],
-                    "author": {
-                        "login": last_comment[1],
-                        "__typename": comment_author_type,
-                    },
-                }
+                {"createdAt": timestamp, "author": actor}
+                for timestamp, actor in comment_window
             ]
-            if last_comment
-            else []
         },
-        "commits": {"nodes": [{"commit": commit}]},
+        "commits": {"nodes": commit_nodes},
     }
 
 
@@ -345,6 +379,104 @@ def test_bot_events_never_count_as_activity() -> None:
         assert row.last_comment_days is None
 
 
+def test_a_bot_comment_does_not_bury_the_human_one() -> None:
+    # A human replied yesterday, a bot after them: the comment channel must
+    # read the human rather than fall back to the 30-day-old commit.
+    now = datetime(2026, 6, 19, tzinfo=UTC)
+    rows = model.normalize_rows(
+        [
+            pr(
+                1,
+                "Bot replied last",
+                ["alice"],
+                last_commit=(_iso(now, 30), "user"),
+                comment_events=[(_iso(now, 1), HUMAN), (_iso(now, 0), BOT)],
+            )
+        ],
+        "user",
+        now=now,
+    )
+    assert rows[0].last_comment_days == 1
+    assert rows[0].last_activity_days == 1
+    # alice, not the bot and not the viewer: their move, so the lag is yours.
+    assert rows[0].last_activity_mine is False
+    assert rows[0].is_stale is False
+
+
+def test_a_bot_review_does_not_bury_the_human_one() -> None:
+    # The same hole on the reviews connection — coverage bots submit reviews.
+    now = datetime(2026, 6, 19, tzinfo=UTC)
+    rows = model.normalize_rows(
+        [
+            pr(
+                1,
+                "Coverage bot reviewed last",
+                ["alice"],
+                last_commit=(_iso(now, 30), "user"),
+                review_events=[(_iso(now, 3), HUMAN), (_iso(now, 0), BOT)],
+            )
+        ],
+        "user",
+        now=now,
+    )
+    assert rows[0].last_review_days == 3
+    assert rows[0].last_activity_days == 3
+    assert rows[0].last_activity_mine is False
+
+
+def test_a_bot_push_does_not_bury_the_human_commit() -> None:
+    # The same hole on the commits connection: autofix and release tooling
+    # push as readily as a CI bot comments.
+    now = datetime(2026, 6, 19, tzinfo=UTC)
+    rows = model.normalize_rows(
+        [
+            pr(
+                1,
+                "Autofix pushed last",
+                ["alice"],
+                last_review=(_iso(now, 30), "alice"),
+                commit_events=[
+                    (_iso(now, 1), "user"),
+                    (_iso(now, 0), "pre-commit-ci[bot]"),
+                ],
+            )
+        ],
+        "user",
+        now=now,
+    )
+    assert rows[0].last_commit_days == 1
+    assert rows[0].last_activity_days == 1
+    # You pushed, so the days are not a lag of yours.
+    assert rows[0].last_activity_mine is True
+    assert rows[0].is_stale is False
+
+
+def test_an_all_bot_window_still_empties_its_channel() -> None:
+    # Five bot events are still no human move, so the wider window must
+    # leave the updatedAt fallback — and its missing direction — intact.
+    now = datetime(2026, 6, 19, tzinfo=UTC)
+    rows = model.normalize_rows(
+        [
+            pr(
+                1,
+                "Update all deps",
+                author="app/renovate",
+                updated_at=_iso(now, 4),
+                commit_events=[
+                    (_iso(now, days), "renovate[bot]") for days in (8, 7, 6, 5, 4)
+                ],
+                comment_events=[(_iso(now, days), BOT) for days in (6, 5, 4)],
+            )
+        ],
+        "user",
+        now=now,
+    )
+    assert rows[0].last_commit_days is None
+    assert rows[0].last_comment_days is None
+    assert rows[0].last_activity_days == 4
+    assert rows[0].last_activity_mine is None
+
+
 def test_bot_only_pr_falls_back_to_updated_at_with_no_direction() -> None:
     now = datetime(2026, 6, 19, tzinfo=UTC)
     rows = model.normalize_rows(
@@ -419,6 +551,22 @@ def test_check_state_follows_githubs_rollup() -> None:
     for rollup, expected in cases.items():
         rows = model.normalize_rows([pr(1, "x", rollup=rollup)], "user")
         assert rows[0].check_state == expected
+
+
+def test_check_state_reads_the_head_commit_not_the_oldest_fetched() -> None:
+    # Reading nodes[0] of the window reports a superseded commit's verdict.
+    now = datetime(2026, 6, 19, tzinfo=UTC)
+    payload = pr(
+        1,
+        "Pushed a fix",
+        ["alice"],
+        rollup="SUCCESS",
+        commit_events=[(_iso(now, 2), "alice"), (_iso(now, 1), "alice")],
+    )
+    nodes = payload["commits"]["nodes"]  # type: ignore[index]
+    nodes[0]["commit"]["statusCheckRollup"] = {"state": "FAILURE"}
+    rows = model.normalize_rows([payload], "user", now=now)
+    assert rows[0].check_state == "success"
 
 
 def test_conflict_flag() -> None:

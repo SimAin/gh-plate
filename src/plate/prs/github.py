@@ -21,9 +21,16 @@ from plate.core import gh
 # review-request and bot handling. `gh api graphql --paginate` walks pages via
 # $endCursor when the limit needs more than one.
 #
-# The last-activity signal reads one trailing event per channel: the head
-# commit, `reviews(last: 1)` — not latestOpinionatedReviews, so comment-only
-# reviews count — and `comments(last: 1)`. createdAt anchors the Age column.
+# The human-move signal reads the latest human event per activity source:
+# commits, `reviews` — not latestOpinionatedReviews, so comment-only reviews
+# count — and `comments`. createdAt anchors the Age column.
+#
+# Five nodes per source, not one, because bots interleave with people on all
+# three: one bot event would be the whole window, leaving the source to
+# contribute nothing. The width is free — D11 has the measurements.
+#
+# Nodes come back oldest first, so the head commit, whose statusCheckRollup is
+# the CI verdict, is the last of the five.
 #
 # The template's __EXTRA_FIELDS__ slot lets the --timeline variant add its
 # per-node events connection; the plain query carries no trace of it.
@@ -58,13 +65,13 @@ query($owner: String!, $name: String!, $pageSize: Int!, $endCursor: String) {
         reviewRequests(first: 30) {
           nodes { requestedReviewer { ... on User { login } } }
         }
-        reviews(last: 1) {
+        reviews(last: 5) {
           nodes { submittedAt author { login __typename } }
         }
-        comments(last: 1) {
+        comments(last: 5) {
           nodes { createdAt author { login __typename } }
         }
-        commits(last: 1) {
+        commits(last: 5) {
           nodes {
             commit {
               committedDate
@@ -138,13 +145,13 @@ fragment PrFields on PullRequest {
   reviewRequests(first: 30) {
     nodes { requestedReviewer { ... on User { login } } }
   }
-  reviews(last: 1) {
+  reviews(last: 5) {
     nodes { submittedAt author { login __typename } }
   }
-  comments(last: 1) {
+  comments(last: 5) {
     nodes { createdAt author { login __typename } }
   }
-  commits(last: 1) {
+  commits(last: 5) {
     nodes {
       commit {
         committedDate
