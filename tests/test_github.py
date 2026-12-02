@@ -103,6 +103,28 @@ def test_sprint_query_requests_viewer_login() -> None:
     assert "viewer { login }" in query
 
 
+def test_both_issue_queries_read_the_same_activity_fields() -> None:
+    # Staleness must read the same however an issue reached the view (D17):
+    # the search and the board query each define and spread one shared fragment.
+    board = github._sprint_query("an-org", "organization", 2, "Iteration", "Status")
+    for query in (github.ISSUE_QUERY, board):
+        assert query.count("fragment ActivityFields on Issue") == 1
+        assert query.count("...ActivityFields") == 1
+
+
+def test_linked_pr_activity_is_not_nested_in_the_issue_queries() -> None:
+    # The 31-of-34 points D17 moved out: the issue fragment keeps the PR refs
+    # and the node id the batch keys on, and nothing nested under them.
+    assert "nodes { id number state isDraft }" in github._ACTIVITY_FRAGMENT
+    for nested in ("commits(", "reviews(", "submittedAt", "mergedAt"):
+        assert nested not in github._ACTIVITY_FRAGMENT
+    for source in ("commits(last: 5)", "reviews(last: 5)", "comments(last: 5)"):
+        assert source in github.PR_ACTIVITY_QUERY
+    # A merge is a move, and mergedBy is what the bot check reads.
+    assert "mergedAt" in github.PR_ACTIVITY_QUERY
+    assert "mergedBy { login __typename }" in github.PR_ACTIVITY_QUERY
+
+
 def test_sprint_query_uses_user_root() -> None:
     query = github._sprint_query("a-user", "user", 5, "Sprint", "Column")
     assert 'user(login: "a-user")' in query
@@ -939,7 +961,7 @@ def test_fetch_sprint_items_returns_items_and_viewer(
     monkeypatch.setattr(gh, "run_command", _fake_run_with_stdout(payload))
 
     items, viewer = github.fetch_sprint_items(
-        "acme", "organization", 2, "Iteration", "Status"
+        "acme", "organization", 2, "Iteration", "Status", repo="acme/widgets"
     )
     assert len(items) == 1
     assert viewer == "hub-user"
@@ -952,7 +974,7 @@ def test_fetch_sprint_items_viewer_none_when_missing(
     monkeypatch.setattr(gh, "run_command", _fake_run_with_stdout(payload))
 
     items, viewer = github.fetch_sprint_items(
-        "acme", "organization", 2, "Iteration", "Status"
+        "acme", "organization", 2, "Iteration", "Status", repo="acme/widgets"
     )
     assert items == []
     assert viewer is None
@@ -975,7 +997,7 @@ def test_fetch_sprint_items_paginates_with_cursor(
 
     monkeypatch.setattr(gh, "run_command", fake_run)
     items, viewer = github.fetch_sprint_items(
-        "acme", "organization", 2, "Iteration", "Status"
+        "acme", "organization", 2, "Iteration", "Status", repo="acme/widgets"
     )
     assert [i["n"] for i in items] == [1, 2]
     assert viewer == "hub-user"
@@ -996,7 +1018,7 @@ def test_fetch_sprint_items_caps_runaway_pagination(
     monkeypatch.setattr(gh, "run_command", fake_run)
 
     items, _viewer = github.fetch_sprint_items(
-        "acme", "organization", 2, "Iteration", "Status"
+        "acme", "organization", 2, "Iteration", "Status", repo="acme/widgets"
     )
     assert len(items) == github.SPRINT_ITEM_CAP
     assert fake_run.calls["n"] == 1  # type: ignore[attr-defined]
@@ -1007,7 +1029,9 @@ def test_fetch_sprint_items_gh_failure_raises_with_project(
 ) -> None:
     monkeypatch.setattr(gh, "run_command", _fake_run_with_stdout("boom", returncode=1))
     with pytest.raises(gh.PlateError) as excinfo:
-        github.fetch_sprint_items("acme", "organization", 2, "Iteration", "Status")
+        github.fetch_sprint_items(
+            "acme", "organization", 2, "Iteration", "Status", repo="acme/widgets"
+        )
     message = str(excinfo.value)
     assert "gh failed to fetch project acme/2" in message
     assert "boom" in message
@@ -1018,7 +1042,9 @@ def test_fetch_sprint_items_invalid_json_raises_parse_error(
 ) -> None:
     monkeypatch.setattr(gh, "run_command", _fake_run_with_stdout("not json"))
     with pytest.raises(gh.PlateError, match="Could not parse gh response"):
-        github.fetch_sprint_items("acme", "organization", 2, "Iteration", "Status")
+        github.fetch_sprint_items(
+            "acme", "organization", 2, "Iteration", "Status", repo="acme/widgets"
+        )
 
 
 def test_fetch_sprint_items_missing_project_raises(
@@ -1027,7 +1053,9 @@ def test_fetch_sprint_items_missing_project_raises(
     payload = json.dumps({"data": {"organization": {"projectV2": None}}})
     monkeypatch.setattr(gh, "run_command", _fake_run_with_stdout(payload))
     with pytest.raises(gh.PlateError) as excinfo:
-        github.fetch_sprint_items("acme", "organization", 2, "Iteration", "Status")
+        github.fetch_sprint_items(
+            "acme", "organization", 2, "Iteration", "Status", repo="acme/widgets"
+        )
     message = str(excinfo.value)
     assert "No project #2 found for acme" in message
     assert "read:project" in message
@@ -1045,10 +1073,14 @@ def test_fetch_sprint_items_insufficient_scopes_raises_actionable_error(
     monkeypatch.setattr(gh, "run_command", _fake_run_with_stdout(payload))
 
     with pytest.raises(gh.PlateError, match="read:project"):
-        github.fetch_sprint_items("acme", "organization", 2, "Iteration", "Status")
+        github.fetch_sprint_items(
+            "acme", "organization", 2, "Iteration", "Status", repo="acme/widgets"
+        )
 
     with pytest.raises(gh.PlateError, match="gh auth refresh -s read:project"):
-        github.fetch_sprint_items("acme", "organization", 2, "Iteration", "Status")
+        github.fetch_sprint_items(
+            "acme", "organization", 2, "Iteration", "Status", repo="acme/widgets"
+        )
 
 
 def test_fetch_sprint_items_other_graphql_error_raises_generic_dump(
@@ -1058,7 +1090,9 @@ def test_fetch_sprint_items_other_graphql_error_raises_generic_dump(
     monkeypatch.setattr(gh, "run_command", _fake_run_with_stdout(payload))
 
     with pytest.raises(gh.PlateError, match="GraphQL error"):
-        github.fetch_sprint_items("acme", "organization", 2, "Iteration", "Status")
+        github.fetch_sprint_items(
+            "acme", "organization", 2, "Iteration", "Status", repo="acme/widgets"
+        )
 
 
 def test_fetch_project_fields_insufficient_scopes_raises_actionable_error(
@@ -1155,3 +1189,266 @@ def test_conftest_guard_refuses_a_real_subprocess() -> None:
     # call fails here rather than reaching a real gh.
     with pytest.raises(AssertionError, match="must not shell out"):
         gh.run_command(["gh", "--version"])
+
+
+# --- the linked-PR activity second fetch (D17) --------------------------------
+
+
+def _pr_ref(node_id: str, number: int) -> dict[str, Any]:
+    """A linked-PR ref as the Issues search returns it: no activity yet."""
+    return {"id": node_id, "number": number, "state": "OPEN", "isDraft": False}
+
+
+def _issue_linking(number: int, *refs: dict[str, Any]) -> dict[str, Any]:
+    return {"number": number, "closedByPullRequestsReferences": {"nodes": list(refs)}}
+
+
+def _pr_activity_payload(*ids: str) -> str:
+    """A ``PR_ACTIVITY_QUERY`` response granting each id one human commit."""
+    return json.dumps(
+        {
+            "data": {
+                "nodes": [
+                    {
+                        "id": node_id,
+                        "mergedAt": None,
+                        "mergedBy": None,
+                        "commits": {
+                            "nodes": [
+                                {
+                                    "commit": {
+                                        "committedDate": "2026-06-01T00:00:00Z",
+                                        "author": {"user": {"login": "alice"}},
+                                    }
+                                }
+                            ]
+                        },
+                        "reviews": {"nodes": []},
+                        "comments": {"nodes": []},
+                    }
+                    for node_id in ids
+                ]
+            }
+        }
+    )
+
+
+def _ids_sent(args: list[str]) -> list[str]:
+    return [a[len("ids[]=") :] for a in args if a.startswith("ids[]=")]
+
+
+@pytest.mark.parametrize(
+    "issues",
+    [
+        [],
+        [{"number": 1}],  # no PR refs fetched at all (a context ancestor)
+        [_issue_linking(1)],  # fetched, nothing linked
+        [_issue_linking(1, {"number": 9})],  # a ref with no node id
+    ],
+)
+def test_attach_linked_pr_activity_makes_no_request_without_ids(
+    monkeypatch: pytest.MonkeyPatch, issues: list[dict[str, Any]]
+) -> None:
+    # The whole point of the second fetch being separate: when nothing is
+    # linked — the common case — there is no round trip and no cost.
+    def refuse(args: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("should not shell out")
+
+    monkeypatch.setattr(gh, "run_command", refuse)
+    github.attach_linked_pr_activity(issues, "acme")
+
+
+def test_attach_linked_pr_activity_grafts_onto_every_copy_of_a_shared_pr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Two issues linking one PR: the id is asked for once, and both refs get
+    # the activity, so neither issue reads as having an inactive fix.
+    first, second = _pr_ref("PR_1", 41), _pr_ref("PR_1", 41)
+    issues = [_issue_linking(1, first), _issue_linking(2, second)]
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        captured["args"] = args
+        return subprocess.CompletedProcess(
+            args, 0, stdout=_pr_activity_payload("PR_1"), stderr=""
+        )
+
+    monkeypatch.setattr(gh, "run_command", fake_run)
+    github.attach_linked_pr_activity(issues, "acme")
+
+    assert _ids_sent(captured["args"]) == ["PR_1"]
+    for ref in (first, second):
+        assert (
+            ref["commits"]["nodes"][0]["commit"]["author"]["user"]["login"] == "alice"
+        )
+        assert ref["number"] == 41  # the ref's own fields survive the graft
+
+
+def test_attach_linked_pr_activity_batches_at_the_hundred_id_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # GitHub caps nodes(ids:) at 100, so 101 linked PRs are two requests.
+    refs = [_pr_ref(f"PR_{n}", n) for n in range(101)]
+    batches: list[list[str]] = []
+
+    def fake_run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        ids = _ids_sent(args)
+        batches.append(ids)
+        return subprocess.CompletedProcess(
+            args, 0, stdout=_pr_activity_payload(*ids), stderr=""
+        )
+
+    monkeypatch.setattr(gh, "run_command", fake_run)
+    github.attach_linked_pr_activity([_issue_linking(1, *refs)], "acme")
+
+    assert [len(b) for b in batches] == [100, 1]
+    assert all("commits" in ref for ref in refs)
+
+
+def test_attach_linked_pr_activity_failure_is_fatal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Splitting one query into two must not turn a hard failure into a silently
+    # wrong age: when this activity was nested, losing it lost the view.
+    monkeypatch.setattr(gh, "run_command", _fake_run_with_stdout("boom", returncode=1))
+    with pytest.raises(gh.PlateError, match="linked pull requests for acme"):
+        github.attach_linked_pr_activity(
+            [_issue_linking(1, _pr_ref("PR_1", 41))], "acme"
+        )
+
+
+def test_attach_linked_pr_activity_retries_a_transient_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One 502 on the second fetch used to fail a view the search itself would
+    # have survived; both now run under the shared retry policy. The batch is
+    # resent whole — there is nothing to make cheaper at 3 points.
+    fake_run = _flaky_fake_run(1, _pr_activity_payload("PR_1"))
+    monkeypatch.setattr(gh, "run_command", fake_run)
+    monkeypatch.setattr(gh.time, "sleep", lambda seconds: None)
+
+    ref = _pr_ref("PR_1", 41)
+    github.attach_linked_pr_activity([_issue_linking(1, ref)], "acme")
+
+    seen = fake_run.seen  # type: ignore[attr-defined]
+    assert [_ids_sent(args) for args in seen] == [["PR_1"], ["PR_1"]]
+    assert ref["commits"]["nodes"][0]["commit"]["committedDate"].startswith("2026")
+
+
+def test_attach_linked_pr_activity_exhausted_retries_are_fatal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Retrying must not soften the failure into a half-filled payload: a wrong
+    # age is worse than a view that says it could not fetch.
+    fake_run = _flaky_fake_run(99, "")
+    monkeypatch.setattr(gh, "run_command", fake_run)
+    sleeps: list[float] = []
+    monkeypatch.setattr(gh.time, "sleep", sleeps.append)
+
+    with pytest.raises(gh.PlateError) as excinfo:
+        github.attach_linked_pr_activity(
+            [_issue_linking(1, _pr_ref("PR_1", 41))], "acme"
+        )
+
+    assert f"HTTP 502 on {gh.MAX_ATTEMPTS} attempts" in str(excinfo.value)
+    assert len(fake_run.seen) == gh.MAX_ATTEMPTS  # type: ignore[attr-defined]
+    assert sleeps == [1.0, 2.0]  # backoff grows; nothing after the last attempt
+
+
+def test_attach_linked_pr_activity_graphql_errors_are_fatal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    errors = json.dumps({"errors": [{"message": "nope"}]})
+    monkeypatch.setattr(gh, "run_command", _fake_run_with_stdout(errors))
+    with pytest.raises(gh.PlateError, match="GraphQL error"):
+        github.attach_linked_pr_activity(
+            [_issue_linking(1, _pr_ref("PR_1", 41))], "acme"
+        )
+
+
+def _board_item(
+    number: int,
+    repo: str | None,
+    *refs: dict[str, Any],
+    iteration: str | None = "Sprint 3",
+    typename: str = "Issue",
+) -> dict[str, Any]:
+    """A board item as the sprint query returns it, its content linking ``refs``."""
+    content: dict[str, Any] = {"__typename": typename, **_issue_linking(number, *refs)}
+    if repo is not None:
+        content["repository"] = {"nameWithOwner": repo}
+    item: dict[str, Any] = {"content": content}
+    if iteration is not None:
+        item["iteration"] = {"title": iteration}
+    return item
+
+
+def test_fetch_sprint_items_fills_in_linked_pr_activity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The sprint view reads the same human move as the Issues search (D17), so
+    # the board's items take the same second fetch.
+    fake_run = _paged_fake_run(
+        [
+            _sprint_payload([_board_item(7, "acme/widgets", _pr_ref("PR_1", 41))]),
+            _pr_activity_payload("PR_1"),
+        ]
+    )
+    monkeypatch.setattr(gh, "run_command", fake_run)
+
+    items, _viewer = github.fetch_sprint_items(
+        "acme", "organization", 2, "Iteration", "Status", repo="acme/widgets"
+    )
+    assert fake_run.calls["n"] == 2  # type: ignore[attr-defined]
+    grafted = items[0]["content"]["closedByPullRequestsReferences"]["nodes"][0]
+    assert grafted["commits"]["nodes"][0]["commit"]["committedDate"].startswith("2026")
+
+
+def test_fetch_sprint_items_skips_linked_prs_the_view_will_not_render(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A shared board carries other repos' work, non-issue items, and items the
+    # @current filter never really matched — none of which reach this repo's
+    # sprint. Their linked PRs are not ours to fetch: the cost buys nothing,
+    # and since the fetch is fatal, another repo's unreachable PR took this
+    # sprint down with it.
+    fake_run = _paged_fake_run(
+        [
+            _sprint_payload(
+                [
+                    _board_item(7, "acme/widgets"),  # ours, nothing linked
+                    _board_item(8, "acme/gadgets", _pr_ref("PR_B", 80)),
+                    _board_item(9, "acme/widgets", _pr_ref("PR_C", 90), iteration=None),
+                    _board_item(
+                        10, "acme/widgets", _pr_ref("PR_D", 99), typename="PullRequest"
+                    ),
+                ]
+            )
+        ]
+    )
+    monkeypatch.setattr(gh, "run_command", fake_run)
+
+    github.fetch_sprint_items(
+        "acme", "organization", 2, "Iteration", "Status", repo="acme/widgets"
+    )
+    assert fake_run.calls["n"] == 1  # type: ignore[attr-defined]
+
+
+def test_search_issues_fills_in_linked_pr_activity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # End to end across the two fetches: callers (and the model) get one
+    # complete payload, never a half-filled ref.
+    ref = _pr_ref("PR_1", 41)
+    pages = [
+        _search_payload(1, [_issue_linking(7, ref)]),
+        _pr_activity_payload("PR_1"),
+    ]
+    fake_run = _paged_fake_run(pages)
+    monkeypatch.setattr(gh, "run_command", fake_run)
+
+    issues, _total, viewer = github.fetch_assigned_issues("an-org/a-repo", 10)
+    assert viewer == "hub-user"
+    assert fake_run.calls["n"] == 2  # type: ignore[attr-defined]
+    grafted = issues[0]["closedByPullRequestsReferences"]["nodes"][0]
+    assert grafted["commits"]["nodes"][0]["commit"]["committedDate"].startswith("2026")

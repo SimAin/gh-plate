@@ -56,7 +56,7 @@ def test_envelope_carries_every_key_with_nulls_for_absent_scopes() -> None:
         "notes",
         "data",
     ]
-    assert payload["schema"] == jsonout.SCHEMA_VERSION == 1
+    assert payload["schema"] == jsonout.SCHEMA_VERSION == 2
     assert payload["generated_at"] == "2026-06-19T12:00:00Z"
     assert payload["repo"] is None and payload["sprint"] is None
     assert payload["notes"] == []

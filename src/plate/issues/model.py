@@ -7,8 +7,8 @@ consumes is produced by :mod:`plate.issues.github`.
 The "yours" slice renders as a **tree**: every issue assigned to you is a node,
 shown beneath its parent. Ancestors that are *not* assigned to you are still
 materialised as context nodes (rendered dimmed) so a child never floats
-parentless. Ordering is *active-first by subtree* — a group sorts by the most
-recently touched issue anywhere beneath it, so the cluster you are working in
+parentless. Ordering is *active-first by subtree* — a subtree sorts by the
+most recent human move anywhere beneath it, so the cluster you are working in
 now rises as a whole unit and stale clusters sink intact.
 
 Scope note: every *owned* node is assigned to you, hence always owned, so the
@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from plate.core.activity import connection_nodes, latest_human_event
 from plate.core.jsonout import plain
 from plate.core.text import compact_text, parse_timestamp
 
@@ -87,6 +88,11 @@ class IssueRow:
     ``assignees`` is the issue's assignee logins as fetched; it is ``[]`` for
     a context ancestor (the queries don't fetch them there) or when the issue
     genuinely has none.
+
+    ``age_days`` is days since the last human move (see
+    :func:`human_move_days`) — the one figure behind the Age column, staleness,
+    and active-first ordering. It is ``None`` on a context ancestor, which has
+    no human move to measure.
     """
 
     repo: str
@@ -128,6 +134,55 @@ def age_in_days(updated_at: Any, now: datetime | None) -> int | None:
     if updated is None:
         return None
     return max(0, (now - updated).days)
+
+
+def _activity_candidates(issue: dict[str, Any]) -> list[tuple[Any, Any]]:
+    """Every ``(timestamp, author)`` the human-move signal weighs for ``issue``.
+
+    The issue's opening post and latest comments, plus each linked PR's last
+    commit, its recent reviews and comments, and its merge — what the fetch
+    layer's ``ActivityFields`` fragment and ``PR_ACTIVITY_QUERY`` request
+    between them. Every linked PR counts whatever its state: merging the fix is
+    the most decisive move there is on the issue it closes, and the
+    merged-but-still-open nudge is the linked-PR marker's job, not staleness's.
+
+    A ref whose activity never arrived (no second fetch, or a fixture that
+    predates it) contributes nothing and falls through to the issue's own
+    comments, rather than reading as a PR with no activity.
+    """
+    candidates: list[tuple[Any, Any]] = [(issue.get("createdAt"), issue.get("author"))]
+    for node in connection_nodes(issue.get("comments")):
+        candidates.append((node.get("createdAt"), node.get("author")))
+    for pr in connection_nodes(issue.get("closedByPullRequestsReferences")):
+        candidates.append((pr.get("mergedAt"), pr.get("mergedBy")))
+        for node in connection_nodes(pr.get("commits")):
+            commit = node.get("commit")
+            if not isinstance(commit, dict):
+                continue
+            author = commit.get("author")
+            user = author.get("user") if isinstance(author, dict) else None
+            candidates.append((commit.get("committedDate"), user))
+        for node in connection_nodes(pr.get("reviews")):
+            candidates.append((node.get("submittedAt"), node.get("author")))
+        for node in connection_nodes(pr.get("comments")):
+            candidates.append((node.get("createdAt"), node.get("author")))
+    return candidates
+
+
+def human_move_days(issue: dict[str, Any], now: datetime | None) -> int | None:
+    """Days since the last human move on ``issue`` (D17).
+
+    Falls back to ``updatedAt`` only when nothing human is visible at all — a
+    bot-opened issue with only bots commenting. That is the same accepted hole
+    D11 leaves for bot-only PRs. Label churn, assignment and body edits never
+    count: they bump ``updatedAt`` without anyone moving the work.
+    """
+    latest = latest_human_event(_activity_candidates(issue))
+    if latest is None:
+        return age_in_days(issue.get("updatedAt"), now)
+    if now is None:
+        return None
+    return max(0, (now - latest).days)
 
 
 def strip_emoji_shortcodes(name: str) -> str:
@@ -291,10 +346,13 @@ def _row_from_issue(
     ``context=True, mine=False``, the fetched path ``context=False`` with ``mine``
     computed by :func:`build_index`. Structure-only context rows carry no
     labels/comments/PR/assignee data — none of it is fetched for them, and none
-    is the signal a dimmed context node is meant to show.
+    is the signal a dimmed context node is meant to show. Nor do they carry an
+    age: fetched without activity fields, their only date is ``updatedAt``,
+    which a sub-issue changing bumps — mixed into :func:`build_forest`'s
+    subtree minimum, it would float every context-headed cluster.
     """
     repo = _repo_of(issue, default_repo)
-    age = age_in_days(issue.get("updatedAt"), now)
+    age = None if context else human_move_days(issue, now)
     sub_total, sub_completed = _sub_summary(issue)
     pr_state, pr_number = (None, None) if context else dominant_pr(issue)
     return IssueRow(
@@ -446,8 +504,8 @@ def build_forest(index: dict[IssueKey, IssueRow]) -> list[TreeNode]:
     age anywhere in the subtree, ascending, ties broken by the full
     ``(repo, number)`` key. This floats the cluster you are working in now to
     the top as a whole unit, while stale clusters sink intact. A node with no
-    age (missing timestamp) contributes nothing, so a subtree of only undated
-    nodes sorts last.
+    age (a context ancestor, or a missing timestamp) contributes nothing, so a
+    subtree of only undated nodes sorts last.
     """
     children: dict[IssueKey, list[IssueKey]] = {}
     roots: list[IssueKey] = []
@@ -512,7 +570,7 @@ def group_by_repo(index: dict[IssueKey, IssueRow]) -> list[tuple[str, list[TreeN
     building per-partition is safe and simple.
 
     Sections are ordered most-recently-active first: ascending by the minimum
-    ``age_days`` across *all* of a repo's rows (mirroring the ``NO_AGE``
+    ``age_days`` among a repo's dated rows (mirroring the ``NO_AGE``
     sentinel :func:`build_forest` uses, so a repo with no datable activity at
     all sorts last), ties broken alphabetically by repo name.
     """
@@ -638,6 +696,30 @@ def _field_value(item: dict[str, Any], key: str, subkey: str) -> str | None:
     return None
 
 
+def sprint_issue_content(item: dict[str, Any], repo: str) -> dict[str, Any] | None:
+    """``item``'s issue content if the sprint view renders it, else ``None``.
+
+    The one test of what a board item must be to reach the screen: in the
+    current iteration, an issue rather than a PR or a draft, and in ``repo``.
+    Both ends of the sprint fetch ask it — ``github.fetch_sprint_items`` to
+    decide whose linked PRs are worth a second request, this module to decide
+    what becomes a row — so the fetch cannot pay for, or fail on, an item the
+    view was always going to drop.
+
+    The iteration check is belt-and-braces (#2): under a correct ``@current``
+    filter every item carries an iteration value, so one that doesn't was never
+    really matched by the sprint filter and must not read as "this sprint".
+    """
+    if _field_value(item, "iteration", "title") is None:
+        return None
+    content = item.get("content")
+    if not isinstance(content, dict) or content.get("__typename") != "Issue":
+        return None
+    if (content.get("repository") or {}).get("nameWithOwner") != repo:
+        return None
+    return content
+
+
 def build_sprint_view(
     items: list[dict[str, Any]],
     *,
@@ -649,10 +731,12 @@ def build_sprint_view(
 ) -> SprintView:
     """Project board items -> a :class:`SprintView` of three sorted buckets.
 
-    Non-issue items (PRs, drafts) and items belonging to a different repository
-    than ``repo`` are dropped — the board can span repos. The sprint title is the
-    iteration value of the first surviving item. Each bucket sorts active-first by
-    ``status_order`` (ties by issue number, descending).
+    Items the view does not render — non-issues (PRs, drafts), other repos' work
+    on a board that spans repos, anything the ``@current`` filter did not really
+    match — are dropped by :func:`sprint_issue_content`, which the fetch layer
+    shares. The sprint title is the iteration value of the first surviving item.
+    Each bucket sorts active-first by ``status_order`` (ties by issue number,
+    descending).
     """
     # The sprint title comes from any item's iteration value — read it before the
     # repo/issue filtering so an active-but-empty sprint (a real iteration with no
@@ -666,19 +750,11 @@ def build_sprint_view(
 
     rows: list[SprintRow] = []
     for item in items:
-        # Belt-and-braces (#2): under a correct ``@current`` filter every item
-        # carries an iteration value, so one that doesn't wasn't really matched
-        # by the sprint filter — drop it rather than render it as "this sprint".
-        if _field_value(item, "iteration", "title") is None:
-            continue
-        content = item.get("content") or {}
-        if content.get("__typename") != "Issue":
-            continue
-        repo_name = (content.get("repository") or {}).get("nameWithOwner")
-        if repo_name != repo:
+        content = sprint_issue_content(item, repo)
+        if content is None:
             continue
         assignees = _assignees(content)
-        age = age_in_days(content.get("updatedAt"), now)
+        age = human_move_days(content, now)
         sub_total, sub_completed = _sub_summary(content)
         pr_state, pr_number = dominant_pr(content)
         rows.append(

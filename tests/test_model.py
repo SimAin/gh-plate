@@ -35,6 +35,9 @@ def make_issue(
     prs: list[dict[str, Any]] | None = None,
     repo: str | None = None,
     assignees: list[str] | None = None,
+    created_days_ago: int | None = None,
+    author: dict[str, Any] | None = None,
+    comment_events: list[tuple[int, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     issue: dict[str, Any] = {
         "number": number,
@@ -59,6 +62,16 @@ def make_issue(
         issue["repository"] = {"nameWithOwner": repo}
     if assignees is not None:
         issue["assignees"] = {"nodes": [{"login": a} for a in assignees]}
+    # The ActivityFields fragment's shape. Left out, the payload carries no
+    # activity fields, so a test setting only updated_days_ago exercises the
+    # updatedAt fallback.
+    if created_days_ago is not None:
+        issue["createdAt"] = _ts(created_days_ago)
+        issue["author"] = author
+    if comment_events is not None:
+        issue["comments"]["nodes"] = [
+            {"createdAt": _ts(days), "author": who} for days, who in comment_events
+        ]
     return issue
 
 
@@ -136,8 +149,54 @@ def test_issue_state_two_branches() -> None:
 # --- linked PRs ("fix in flight") --------------------------------------------
 
 
-def _pr(number: int, state: str, *, draft: bool = False) -> dict[str, Any]:
-    return {"number": number, "state": state, "isDraft": draft}
+HUMAN = {"login": "alice", "__typename": "User"}
+BOT = {"login": "stale-bot", "__typename": "Bot"}
+
+
+def _pr(
+    number: int,
+    state: str,
+    *,
+    draft: bool = False,
+    commits: list[tuple[int, str]] | None = None,
+    reviews: list[tuple[int, dict[str, Any]]] | None = None,
+    comments: list[tuple[int, dict[str, Any]]] | None = None,
+    merged: tuple[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """A linked-PR node, shaped as ``attach_linked_pr_activity`` grafts it.
+
+    Each activity source is ``(days_ago, who)``; ``commits``, ``reviews`` and
+    ``comments`` take a list, oldest first, because the query fetches five of
+    each. A commit names its author by bare login — the query selects ``author
+    { user { login } }`` there, with no ``__typename`` to read.
+    """
+    pr: dict[str, Any] = {"number": number, "state": state, "isDraft": draft}
+    if commits is not None:
+        pr["commits"] = {
+            "nodes": [
+                {
+                    "commit": {
+                        "committedDate": _ts(days),
+                        "author": {"user": {"login": login}},
+                    }
+                }
+                for days, login in commits
+            ]
+        }
+    if reviews is not None:
+        pr["reviews"] = {
+            "nodes": [
+                {"submittedAt": _ts(days), "author": who} for days, who in reviews
+            ]
+        }
+    if comments is not None:
+        pr["comments"] = {
+            "nodes": [{"createdAt": _ts(days), "author": who} for days, who in comments]
+        }
+    if merged is not None:
+        days, who = merged
+        pr["mergedAt"], pr["mergedBy"] = _ts(days), who
+    return pr
 
 
 def test_dominant_pr_prefers_open_over_merged_over_closed() -> None:
@@ -173,6 +232,245 @@ def test_pr_state_flows_to_owned_row_but_not_context() -> None:
     assert idx[k(11)].pr_state == model.PR_MERGED
     assert idx[k(11)].pr_number == 20
     assert idx[k(10)].pr_state is None  # context ancestor carries no PR marker
+
+
+# --- staleness: the human move (D17) ------------------------------------------
+
+
+def test_bot_relabel_does_not_freshen_an_undiscussed_issue() -> None:
+    # The scenario D17 exists for: a human opened this 40 days ago, nobody has
+    # said a word since, and a bot relabelled it yesterday (bumping updatedAt).
+    issue = make_issue(1, updated_days_ago=1, created_days_ago=40, author=HUMAN)
+    row = index([issue])[k(1)]
+    assert (row.age_days, row.is_stale) == (40, True)
+
+
+def test_human_comment_is_a_move() -> None:
+    issue = make_issue(
+        1, created_days_ago=40, author=HUMAN, comment_events=[(3, HUMAN)]
+    )
+    row = index([issue])[k(1)]
+    assert (row.age_days, row.is_stale) == (3, False)
+
+
+def test_bot_comment_does_not_hide_an_earlier_human_comment() -> None:
+    # Why the fragment fetches five comments, not one: the stale-bot nudge on
+    # top must not bury the human reply beneath it.
+    issue = make_issue(
+        1,
+        updated_days_ago=1,
+        created_days_ago=40,
+        author=HUMAN,
+        comment_events=[(5, HUMAN), (1, BOT)],
+    )
+    assert index([issue])[k(1)].age_days == 5
+
+
+def test_bot_comment_alone_leaves_the_issue_as_old_as_its_opening_post() -> None:
+    issue = make_issue(
+        1,
+        updated_days_ago=1,
+        created_days_ago=40,
+        author=HUMAN,
+        comment_events=[(1, BOT)],
+    )
+    row = index([issue])[k(1)]
+    assert (row.age_days, row.is_stale) == (40, True)
+
+
+def test_fix_in_flight_on_a_linked_pr_is_a_move() -> None:
+    # No discussion on the issue at all, but someone pushed to its fix today.
+    # Pushing to a PR never bumps the issue's own updatedAt, which is exactly
+    # why the old reading called this issue stale.
+    issue = make_issue(
+        1,
+        updated_days_ago=30,
+        created_days_ago=30,
+        author=HUMAN,
+        prs=[_pr(41, "OPEN", commits=[(0, "alice")])],
+    )
+    row = index([issue])[k(1)]
+    assert (row.age_days, row.is_stale) == (0, False)
+
+
+def test_linked_pr_review_and_comment_are_moves() -> None:
+    reviewed = make_issue(
+        1,
+        created_days_ago=30,
+        author=HUMAN,
+        prs=[_pr(41, "OPEN", reviews=[(2, HUMAN)])],
+    )
+    discussed = make_issue(
+        2,
+        created_days_ago=30,
+        author=HUMAN,
+        prs=[_pr(42, "OPEN", comments=[(4, HUMAN)])],
+    )
+    idx = index([reviewed, discussed])
+    assert (idx[k(1)].age_days, idx[k(2)].age_days) == (2, 4)
+
+
+def test_merged_linked_pr_still_counts_as_a_move() -> None:
+    # Recency is recency; the merged-but-issue-open nudge is the PR marker's job.
+    issue = make_issue(
+        1,
+        created_days_ago=30,
+        author=HUMAN,
+        prs=[_pr(41, "MERGED", commits=[(2, "alice")])],
+    )
+    row = index([issue])[k(1)]
+    assert (row.age_days, row.pr_state) == (2, model.PR_MERGED)
+
+
+def test_bot_activity_on_a_linked_pr_is_not_a_move() -> None:
+    issue = make_issue(
+        1,
+        created_days_ago=40,
+        author=HUMAN,
+        prs=[_pr(41, "OPEN", commits=[(1, "dependabot[bot]")], reviews=[(1, BOT)])],
+    )
+    assert index([issue])[k(1)].age_days == 40
+
+
+def test_latest_source_wins_across_issue_and_linked_prs() -> None:
+    issue = make_issue(
+        1,
+        created_days_ago=60,
+        author=HUMAN,
+        comment_events=[(20, HUMAN)],
+        prs=[
+            _pr(41, "CLOSED", commits=[(15, "alice")]),
+            _pr(42, "OPEN", reviews=[(9, HUMAN)]),
+        ],
+    )
+    assert index([issue])[k(1)].age_days == 9
+
+
+def test_bot_reply_on_a_linked_pr_does_not_bury_the_human_one() -> None:
+    # The regression that `last: 1` on a linked PR's comments allowed: a human
+    # replied on the fix yesterday, a bot replied after them, and the bot was
+    # the entire window — so the issue jumped from 1d to 40d and stale, making
+    # *activity* read as staleness. Five comments keep the human reply in view.
+    issue = make_issue(
+        1,
+        updated_days_ago=0,
+        created_days_ago=40,
+        author=HUMAN,
+        prs=[_pr(41, "OPEN", comments=[(1, HUMAN), (0, BOT)])],
+    )
+    row = index([issue])[k(1)]
+    assert (row.age_days, row.is_stale) == (1, False)
+
+
+def test_bot_review_on_a_linked_pr_does_not_bury_the_human_one() -> None:
+    # The same hole on the reviews connection — coverage bots submit reviews.
+    issue = make_issue(
+        1,
+        created_days_ago=40,
+        author=HUMAN,
+        prs=[_pr(41, "OPEN", reviews=[(3, HUMAN), (0, BOT)])],
+    )
+    assert index([issue])[k(1)].age_days == 3
+
+
+def test_a_bot_push_on_a_linked_pr_does_not_bury_the_human_commit() -> None:
+    # The same hole on the commits connection, and the last one closed: an
+    # autofix workflow pushing after yesterday's human commit was the entire
+    # `last: 1` window, so the commit contributed nothing and the issue read
+    # back to its opening post — 40d and stale, the day after a person worked
+    # on the fix.
+    issue = make_issue(
+        1,
+        created_days_ago=40,
+        author=HUMAN,
+        prs=[_pr(41, "OPEN", commits=[(1, "alice"), (0, "github-actions[bot]")])],
+    )
+    row = index([issue])[k(1)]
+    assert (row.age_days, row.is_stale) == (1, False)
+
+
+def test_merging_the_fix_is_a_move() -> None:
+    # The most decisive move on an issue: its fix landed. Without mergedAt the
+    # row read back to the PR's last commit, which can be weeks earlier.
+    issue = make_issue(
+        1,
+        updated_days_ago=2,
+        created_days_ago=60,
+        author=HUMAN,
+        prs=[_pr(41, "MERGED", commits=[(30, "alice")], merged=(2, HUMAN))],
+    )
+    row = index([issue])[k(1)]
+    assert (row.age_days, row.is_stale) == (2, False)
+
+
+def test_a_bot_merge_is_not_a_move() -> None:
+    # A merge queue or auto-merge app landing it is not a person moving.
+    issue = make_issue(
+        1,
+        created_days_ago=40,
+        author=HUMAN,
+        prs=[_pr(41, "MERGED", commits=[(30, "alice")], merged=(1, BOT))],
+    )
+    assert index([issue])[k(1)].age_days == 30
+
+
+def test_a_pr_ref_without_grafted_activity_contributes_nothing() -> None:
+    # A ref as the search returns it, before the second fetch fills it in (or
+    # from a fixture predating it): it must fall through to the issue's own
+    # comments, not read as a PR with no activity.
+    issue = make_issue(
+        1,
+        created_days_ago=40,
+        author=HUMAN,
+        comment_events=[(6, HUMAN)],
+        prs=[{"id": "PR_1", "number": 41, "state": "OPEN", "isDraft": False}],
+    )
+    assert index([issue])[k(1)].age_days == 6
+
+
+def test_no_human_activity_falls_back_to_updated_at() -> None:
+    # A bot opened it and only bots have spoken: nothing human to anchor on, so
+    # the row reads updatedAt — the same accepted hole D11 leaves for PRs.
+    issue = make_issue(
+        1,
+        updated_days_ago=2,
+        created_days_ago=90,
+        author=BOT,
+        comment_events=[(2, BOT)],
+    )
+    assert index([issue])[k(1)].age_days == 2
+
+
+def test_context_ancestor_carries_no_age_and_never_floats_its_subtree() -> None:
+    # The epic's updatedAt bumped today (a sub-issue changed), but it is fetched
+    # without activity fields, so it has no human move to offer. Its cluster
+    # must rank on #11's 30 days, below the standalone #3 at 10.
+    epic = make_issue(10, title="Epic", updated_days_ago=0)
+    idx = index(
+        [
+            make_issue(
+                11, parent=epic, updated_days_ago=30, created_days_ago=30, author=HUMAN
+            ),
+            make_issue(3, updated_days_ago=10, created_days_ago=10, author=HUMAN),
+        ]
+    )
+    assert (idx[k(10)].age_days, idx[k(10)].is_stale) == (None, False)
+    assert [n.row.number for n in model.build_forest(idx)] == [3, 10]
+
+
+def test_ordering_follows_the_human_move_not_updated_at() -> None:
+    # #1 was bot-bumped yesterday but no human has moved it in 30 days; #2 had
+    # a human comment 10 days ago. Active-first must put #2 first.
+    bumped = make_issue(1, updated_days_ago=1, created_days_ago=30, author=HUMAN)
+    discussed = make_issue(
+        2,
+        updated_days_ago=10,
+        created_days_ago=30,
+        author=HUMAN,
+        comment_events=[(10, HUMAN)],
+    )
+    forest = model.build_forest(index([bumped, discussed]))
+    assert [n.row.number for n in forest] == [2, 1]
 
 
 # --- index: owned issues + context ancestors ---------------------------------
@@ -464,6 +762,8 @@ def make_item(
     sub_total: int = 0,
     sub_completed: int = 0,
     prs: list[dict[str, Any]] | None = None,
+    created_days_ago: int | None = None,
+    author: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     content: dict[str, Any] = {"__typename": typename}
     if typename == "Issue":
@@ -483,6 +783,9 @@ def make_item(
                 "closedByPullRequestsReferences": {"nodes": prs or []},
             }
         )
+        if created_days_ago is not None:
+            content["createdAt"] = _ts(created_days_ago)
+            content["author"] = author
     item: dict[str, Any] = {"content": content}
     item["status"] = {"name": status} if status is not None else None
     item["iteration"] = {"title": iteration} if iteration is not None else None
@@ -614,6 +917,34 @@ def test_sprint_drops_items_missing_iteration_value() -> None:
 def test_sprint_empty_when_no_matching_items() -> None:
     view = sprint([make_item(1, typename="PullRequest")])
     assert view.is_empty
+
+
+def test_sprint_staleness_reads_the_human_move() -> None:
+    # The board query spreads the same ActivityFields, so a bot-bumped issue
+    # reads stale on the sprint board exactly as it does in the issue views.
+    view = sprint(
+        [
+            make_item(
+                1,
+                assignees=["me"],
+                updated_days_ago=1,
+                created_days_ago=40,
+                author=HUMAN,
+                prs=[_pr(9, "OPEN")],
+            ),
+            make_item(
+                2,
+                assignees=["me"],
+                updated_days_ago=40,
+                created_days_ago=40,
+                author=HUMAN,
+                prs=[_pr(10, "OPEN", commits=[(1, "alice")])],
+            ),
+        ]
+    )
+    rows = {row.number: row for row in view.yours}
+    assert (rows[1].age_days, rows[1].is_stale) == (40, True)
+    assert (rows[2].age_days, rows[2].is_stale) == (1, False)
 
 
 # --- untrusted text -------------------------------------------------------------

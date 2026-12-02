@@ -71,7 +71,7 @@ def _add_issues_flags(parser: argparse.ArgumentParser) -> None:
         type=_positive_int,
         default=DEFAULT_STALE_DAYS,
         help=(
-            "Flag an issue stale when not updated in this many days. "
+            "Flag an issue stale when no human has moved it in this many days. "
             f"Defaults to {DEFAULT_STALE_DAYS}."
         ),
     )
@@ -292,6 +292,7 @@ def _run_sprint(args: argparse.Namespace, cfg: config.Config, repo: str) -> int:
         project.number,
         project.sprint_field,
         project.status_field,
+        repo=repo,
     )
     now = datetime.now(UTC)
     login = _require_login(viewer)
