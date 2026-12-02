@@ -674,7 +674,7 @@ def test_run_json_wraps_sections_and_notes_in_the_envelope(monkeypatch, capsys) 
     assert cli.main(["retro", "--format", "json"]) == 0
     out, err = capsys.readouterr()
     payload = json.loads(out)
-    assert payload["schema"] == 1
+    assert payload["schema"] == 2
     assert (payload["command"], payload["view"]) == ("retro", "retro")
     assert payload["login"] == "user"
     assert payload["repo"] is None and payload["stale_days"] is None

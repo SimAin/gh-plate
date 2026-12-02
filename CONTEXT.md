@@ -79,8 +79,9 @@ _Avoid_: status, severity
 **Human move**:
 The most recent action a person took on an item. On a PR, the latest across
 its activity sources. On an issue, the latest of its opening post, a human
-comment, or human activity on a PR linked to it — so an issue carrying a fix in
-flight has moved, even with no discussion on it at all. Relabelling,
+comment, or human activity on a PR linked to it, its merge included — so an
+issue carrying a fix in flight has moved, even with no discussion on it at all,
+and one whose fix has landed moved when it landed. Relabelling,
 reassigning and editing are not moves.
 _Avoid_: last activity, touch, update, bump
 
@@ -91,8 +92,8 @@ timestamp and claims no direction. The reading is the same for issues and PRs.
 _Avoid_: old, inactive, untouched, abandoned
 
 **Activity source**:
-One kind of human move read off a PR: its commits, its reviews or its
-comments.
+One kind of human move read off a PR: its commits, its reviews, its comments
+or its merge.
 _Avoid_: channel, signal, event type
 
 **State**:

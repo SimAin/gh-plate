@@ -83,7 +83,7 @@ a domain package back.
 | `plate/core/jsonout.py` | The `--format json` envelope every view shares (`envelope`, `dumps`) and `plain`, which turns the model's dataclasses into JSON-ready dicts. Domains supply `data`; the honesty notes ride in the envelope instead of going to stderr. |
 | `plate/core/config.py` | The JSON config: special-label styles, the per-repo `repos` → project-board mapping, and the `owners` alias table. |
 | `plate/issues/model.py` | Pure domain: raw JSON → `IssueRow` index → sorted forest (`build_index`/`build_forest`); the sprint buckets (`build_sprint_view`); the issue human move (`human_move_days`), health state, progress. |
-| `plate/issues/github.py` | Issue-domain GraphQL fetches (`fetch_assigned_issues`, `fetch_owner_issues`, `fetch_sprint_items`) + pagination + board-field validation, built on `plate.core.gh`. |
+| `plate/issues/github.py` | Issue-domain GraphQL fetches (`fetch_assigned_issues`, `fetch_owner_issues`, `fetch_sprint_items`) + pagination + board-field validation, built on `plate.core.gh`. Also the batched second fetch (`attach_linked_pr_activity`) that fills in linked-PR activity for the human move. |
 | `plate/issues/render.py` | Issue-domain presentation: `terminal_tree`/`markdown_tree`, `sprint_table`/`sprint_markdown`, `owner_tree`/`owner_markdown`, built on `plate.core.render`. |
 | `plate/issues/cli.py` | The `issues` subcommand: flags, and `run()`/`_run_yours`/`_run_owner`/`_run_sprint` dispatch (`--sprint` selects the board view, `--owner` the owner-wide view). |
 | `plate/prs/model.py` | Pure domain: raw GraphQL PR nodes → `PrRow`s (`normalize_rows`), the yours/to-review/the-rest grouping (`sort_key`), the summary counts (`summary_counts`), and the owner view's per-repo sections (`group_by_repo`). |

@@ -159,12 +159,17 @@ def _pr(
     *,
     draft: bool = False,
     commit: tuple[int, str] | None = None,
-    review: tuple[int, dict[str, Any]] | None = None,
-    comment: tuple[int, dict[str, Any]] | None = None,
+    reviews: list[tuple[int, dict[str, Any]]] | None = None,
+    comments: list[tuple[int, dict[str, Any]]] | None = None,
+    merged: tuple[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """A linked-PR node; each activity source is ``(days_ago, who)``. A commit
+    """A linked-PR node, shaped as ``attach_linked_pr_activity`` grafts it.
+
+    Each activity source is ``(days_ago, who)``; ``reviews`` and ``comments``
+    take a list, oldest first, because the query fetches five of each. A commit
     names its author by bare login — the query selects ``author { user { login
-    } }`` there, with no ``__typename`` to read."""
+    } }`` there, with no ``__typename`` to read.
+    """
     pr: dict[str, Any] = {"number": number, "state": state, "isDraft": draft}
     if commit is not None:
         days, login = commit
@@ -178,12 +183,19 @@ def _pr(
                 }
             ]
         }
-    if review is not None:
-        days, who = review
-        pr["reviews"] = {"nodes": [{"submittedAt": _ts(days), "author": who}]}
-    if comment is not None:
-        days, who = comment
-        pr["comments"] = {"nodes": [{"createdAt": _ts(days), "author": who}]}
+    if reviews is not None:
+        pr["reviews"] = {
+            "nodes": [
+                {"submittedAt": _ts(days), "author": who} for days, who in reviews
+            ]
+        }
+    if comments is not None:
+        pr["comments"] = {
+            "nodes": [{"createdAt": _ts(days), "author": who} for days, who in comments]
+        }
+    if merged is not None:
+        days, who = merged
+        pr["mergedAt"], pr["mergedBy"] = _ts(days), who
     return pr
 
 
@@ -283,10 +295,16 @@ def test_fix_in_flight_on_a_linked_pr_is_a_move() -> None:
 
 def test_linked_pr_review_and_comment_are_moves() -> None:
     reviewed = make_issue(
-        1, created_days_ago=30, author=HUMAN, prs=[_pr(41, "OPEN", review=(2, HUMAN))]
+        1,
+        created_days_ago=30,
+        author=HUMAN,
+        prs=[_pr(41, "OPEN", reviews=[(2, HUMAN)])],
     )
     discussed = make_issue(
-        2, created_days_ago=30, author=HUMAN, prs=[_pr(42, "OPEN", comment=(4, HUMAN))]
+        2,
+        created_days_ago=30,
+        author=HUMAN,
+        prs=[_pr(42, "OPEN", comments=[(4, HUMAN)])],
     )
     idx = index([reviewed, discussed])
     assert (idx[k(1)].age_days, idx[k(2)].age_days) == (2, 4)
@@ -309,7 +327,7 @@ def test_bot_activity_on_a_linked_pr_is_not_a_move() -> None:
         1,
         created_days_ago=40,
         author=HUMAN,
-        prs=[_pr(41, "OPEN", commit=(1, "dependabot[bot]"), review=(1, BOT))],
+        prs=[_pr(41, "OPEN", commit=(1, "dependabot[bot]"), reviews=[(1, BOT)])],
     )
     assert index([issue])[k(1)].age_days == 40
 
@@ -322,10 +340,76 @@ def test_latest_source_wins_across_issue_and_linked_prs() -> None:
         comment_events=[(20, HUMAN)],
         prs=[
             _pr(41, "CLOSED", commit=(15, "alice")),
-            _pr(42, "OPEN", review=(9, HUMAN)),
+            _pr(42, "OPEN", reviews=[(9, HUMAN)]),
         ],
     )
     assert index([issue])[k(1)].age_days == 9
+
+
+def test_bot_reply_on_a_linked_pr_does_not_bury_the_human_one() -> None:
+    # The regression that `last: 1` on a linked PR's comments allowed: a human
+    # replied on the fix yesterday, a bot replied after them, and the bot was
+    # the entire window — so the issue jumped from 1d to 40d and stale, making
+    # *activity* read as staleness. Five comments keep the human reply in view.
+    issue = make_issue(
+        1,
+        updated_days_ago=0,
+        created_days_ago=40,
+        author=HUMAN,
+        prs=[_pr(41, "OPEN", comments=[(1, HUMAN), (0, BOT)])],
+    )
+    row = index([issue])[k(1)]
+    assert (row.age_days, row.is_stale) == (1, False)
+
+
+def test_bot_review_on_a_linked_pr_does_not_bury_the_human_one() -> None:
+    # The same hole on the reviews connection — coverage bots submit reviews.
+    issue = make_issue(
+        1,
+        created_days_ago=40,
+        author=HUMAN,
+        prs=[_pr(41, "OPEN", reviews=[(3, HUMAN), (0, BOT)])],
+    )
+    assert index([issue])[k(1)].age_days == 3
+
+
+def test_merging_the_fix_is_a_move() -> None:
+    # The most decisive move on an issue: its fix landed. Without mergedAt the
+    # row read back to the PR's last commit, which can be weeks earlier.
+    issue = make_issue(
+        1,
+        updated_days_ago=2,
+        created_days_ago=60,
+        author=HUMAN,
+        prs=[_pr(41, "MERGED", commit=(30, "alice"), merged=(2, HUMAN))],
+    )
+    row = index([issue])[k(1)]
+    assert (row.age_days, row.is_stale) == (2, False)
+
+
+def test_a_bot_merge_is_not_a_move() -> None:
+    # A merge queue or auto-merge app landing it is not a person moving.
+    issue = make_issue(
+        1,
+        created_days_ago=40,
+        author=HUMAN,
+        prs=[_pr(41, "MERGED", commit=(30, "alice"), merged=(1, BOT))],
+    )
+    assert index([issue])[k(1)].age_days == 30
+
+
+def test_a_pr_ref_without_grafted_activity_contributes_nothing() -> None:
+    # A ref as the search returns it, before the second fetch fills it in (or
+    # from a fixture predating it): it must fall through to the issue's own
+    # comments, not read as a PR with no activity.
+    issue = make_issue(
+        1,
+        created_days_ago=40,
+        author=HUMAN,
+        comment_events=[(6, HUMAN)],
+        prs=[{"id": "PR_1", "number": 41, "state": "OPEN", "isDraft": False}],
+    )
+    assert index([issue])[k(1)].age_days == 6
 
 
 def test_no_human_activity_falls_back_to_updated_at() -> None:

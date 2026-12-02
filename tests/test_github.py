@@ -112,6 +112,19 @@ def test_both_issue_queries_read_the_same_activity_fields() -> None:
         assert query.count("...ActivityFields") == 1
 
 
+def test_linked_pr_activity_is_not_nested_in_the_issue_queries() -> None:
+    # The 31-of-34 points D17 moved out: the issue fragment keeps the PR refs
+    # and the node id the batch keys on, and nothing nested under them.
+    assert "nodes { id number state isDraft }" in github._ACTIVITY_FRAGMENT
+    for nested in ("commits(", "reviews(", "submittedAt", "mergedAt"):
+        assert nested not in github._ACTIVITY_FRAGMENT
+    for source in ("commits(last: 1)", "reviews(last: 5)", "comments(last: 5)"):
+        assert source in github.PR_ACTIVITY_QUERY
+    # A merge is a move, and mergedBy is what the bot check reads.
+    assert "mergedAt" in github.PR_ACTIVITY_QUERY
+    assert "mergedBy { login __typename }" in github.PR_ACTIVITY_QUERY
+
+
 def test_sprint_query_uses_user_root() -> None:
     query = github._sprint_query("a-user", "user", 5, "Sprint", "Column")
     assert 'user(login: "a-user")' in query
@@ -1164,3 +1177,160 @@ def test_conftest_guard_refuses_a_real_subprocess() -> None:
     # call fails here rather than reaching a real gh.
     with pytest.raises(AssertionError, match="must not shell out"):
         gh.run_command(["gh", "--version"])
+
+
+# --- the linked-PR activity second fetch (D17) --------------------------------
+
+
+def _pr_ref(node_id: str, number: int) -> dict[str, Any]:
+    """A linked-PR ref as the Issues search returns it: no activity yet."""
+    return {"id": node_id, "number": number, "state": "OPEN", "isDraft": False}
+
+
+def _issue_linking(number: int, *refs: dict[str, Any]) -> dict[str, Any]:
+    return {"number": number, "closedByPullRequestsReferences": {"nodes": list(refs)}}
+
+
+def _pr_activity_payload(*ids: str) -> str:
+    """A ``PR_ACTIVITY_QUERY`` response granting each id one human commit."""
+    return json.dumps(
+        {
+            "data": {
+                "nodes": [
+                    {
+                        "id": node_id,
+                        "mergedAt": None,
+                        "mergedBy": None,
+                        "commits": {
+                            "nodes": [
+                                {
+                                    "commit": {
+                                        "committedDate": "2026-06-01T00:00:00Z",
+                                        "author": {"user": {"login": "alice"}},
+                                    }
+                                }
+                            ]
+                        },
+                        "reviews": {"nodes": []},
+                        "comments": {"nodes": []},
+                    }
+                    for node_id in ids
+                ]
+            }
+        }
+    )
+
+
+def _ids_sent(args: list[str]) -> list[str]:
+    return [a[len("ids[]=") :] for a in args if a.startswith("ids[]=")]
+
+
+@pytest.mark.parametrize(
+    "issues",
+    [
+        [],
+        [{"number": 1}],  # no PR refs fetched at all (a context ancestor)
+        [_issue_linking(1)],  # fetched, nothing linked
+        [_issue_linking(1, {"number": 9})],  # a ref with no node id
+    ],
+)
+def test_attach_linked_pr_activity_makes_no_request_without_ids(
+    monkeypatch: pytest.MonkeyPatch, issues: list[dict[str, Any]]
+) -> None:
+    # The whole point of the second fetch being separate: when nothing is
+    # linked — the common case — there is no round trip and no cost.
+    def refuse(args: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("should not shell out")
+
+    monkeypatch.setattr(gh, "run_command", refuse)
+    github.attach_linked_pr_activity(issues, "acme")
+
+
+def test_attach_linked_pr_activity_grafts_onto_every_copy_of_a_shared_pr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Two issues linking one PR: the id is asked for once, and both refs get
+    # the activity, so neither issue reads as having an inactive fix.
+    first, second = _pr_ref("PR_1", 41), _pr_ref("PR_1", 41)
+    issues = [_issue_linking(1, first), _issue_linking(2, second)]
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        captured["args"] = args
+        return subprocess.CompletedProcess(
+            args, 0, stdout=_pr_activity_payload("PR_1"), stderr=""
+        )
+
+    monkeypatch.setattr(gh, "run_command", fake_run)
+    github.attach_linked_pr_activity(issues, "acme")
+
+    assert _ids_sent(captured["args"]) == ["PR_1"]
+    for ref in (first, second):
+        assert (
+            ref["commits"]["nodes"][0]["commit"]["author"]["user"]["login"] == "alice"
+        )
+        assert ref["number"] == 41  # the ref's own fields survive the graft
+
+
+def test_attach_linked_pr_activity_batches_at_the_hundred_id_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # GitHub caps nodes(ids:) at 100, so 101 linked PRs are two requests.
+    refs = [_pr_ref(f"PR_{n}", n) for n in range(101)]
+    batches: list[list[str]] = []
+
+    def fake_run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        ids = _ids_sent(args)
+        batches.append(ids)
+        return subprocess.CompletedProcess(
+            args, 0, stdout=_pr_activity_payload(*ids), stderr=""
+        )
+
+    monkeypatch.setattr(gh, "run_command", fake_run)
+    github.attach_linked_pr_activity([_issue_linking(1, *refs)], "acme")
+
+    assert [len(b) for b in batches] == [100, 1]
+    assert all("commits" in ref for ref in refs)
+
+
+def test_attach_linked_pr_activity_failure_is_fatal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Splitting one query into two must not turn a hard failure into a silently
+    # wrong age: when this activity was nested, losing it lost the view.
+    monkeypatch.setattr(gh, "run_command", _fake_run_with_stdout("boom", returncode=1))
+    with pytest.raises(gh.PlateError, match="linked pull requests for acme"):
+        github.attach_linked_pr_activity(
+            [_issue_linking(1, _pr_ref("PR_1", 41))], "acme"
+        )
+
+
+def test_attach_linked_pr_activity_graphql_errors_are_fatal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    errors = json.dumps({"errors": [{"message": "nope"}]})
+    monkeypatch.setattr(gh, "run_command", _fake_run_with_stdout(errors))
+    with pytest.raises(gh.PlateError, match="GraphQL error"):
+        github.attach_linked_pr_activity(
+            [_issue_linking(1, _pr_ref("PR_1", 41))], "acme"
+        )
+
+
+def test_search_issues_fills_in_linked_pr_activity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # End to end across the two fetches: callers (and the model) get one
+    # complete payload, never a half-filled ref.
+    ref = _pr_ref("PR_1", 41)
+    pages = [
+        _search_payload(1, [_issue_linking(7, ref)]),
+        _pr_activity_payload("PR_1"),
+    ]
+    fake_run = _paged_fake_run(pages)
+    monkeypatch.setattr(gh, "run_command", fake_run)
+
+    issues, _total, viewer = github.fetch_assigned_issues("an-org/a-repo", 10)
+    assert viewer == "hub-user"
+    assert fake_run.calls["n"] == 2  # type: ignore[attr-defined]
+    grafted = issues[0]["closedByPullRequestsReferences"]["nodes"][0]
+    assert grafted["commits"]["nodes"][0]["commit"]["committedDate"].startswith("2026")

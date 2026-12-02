@@ -18,19 +18,19 @@ from plate.core.text import compact_text
 
 from .model import normalize_status, strip_emoji
 
-# ``ActivityFields`` is everything the human-move signal reads off an issue
-# (D17): its opening post and latest comments, plus each linked PR's last
-# commit, review and comment — the same three activity sources D11 reads off a
-# PR. The Issues search and the board query both spread it, so staleness reads
-# the same however an issue reached the view. GraphQL fragments are per
-# document, so each query string carries its own copy of this text.
+# ``ActivityFields`` is what the human-move signal (D17) reads off the issue
+# itself: its opening post and latest comments. The Issues search and the board
+# query both spread it, so staleness reads the same however an issue reached the
+# view. GraphQL fragments are per document, so each query string carries its own
+# copy of this text.
 #
-# Five issue comments, not one: a single bot comment (a stale-bot nudge, a CI
-# report) would otherwise hide the human comment beneath it, and the issue
-# would read as old as its opening post. The linked PRs keep D11's
-# ``last: 1``: they have three sources between them, and any deeper nesting
-# multiplies across up to ten PRs per issue. ``totalCount`` rides along for
-# the Cmt column.
+# Five comments, not one: a single bot comment (a stale-bot nudge, a CI report)
+# would otherwise hide the human comment beneath it, and the issue would read as
+# old as its opening post. ``totalCount`` rides along for the Cmt column.
+#
+# A linked PR's own activity is *not* nested here, only its node ``id``. Nesting
+# it cost 31 of the 34 points a page of 100 issues scored, paid on every page
+# whether or not a single issue had a linked PR — see ``PR_ACTIVITY_QUERY``.
 _ACTIVITY_FRAGMENT = """
 fragment ActivityFields on Issue {
   createdAt
@@ -40,15 +40,51 @@ fragment ActivityFields on Issue {
     nodes { createdAt author { login __typename } }
   }
   closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {
-    nodes {
-      number state isDraft
+    nodes { id number state isDraft }
+  }
+}
+"""
+
+# The second fetch: every linked PR's activity in one batch, keyed by node id.
+#
+# Why a second round trip. Nested under the issue search, these three
+# connections multiplied across 10 PRs × 100 issues per page and took a page
+# from 3 points (the pre-D17 query) to 34 — and the whole 31-point surcharge was
+# charged even on a page where no issue had a linked PR at all, which is the
+# common case. Batched here, a *full* 100-PR page costs 3 points and the request
+# is skipped outright when nothing is linked, so the owner view went from 34 to
+# 4 points per page in the measurement that drove this shape.
+#
+# ``last: 5`` on reviews and comments, not ``last: 1``: a single bot reply (a CI
+# report, a coverage bot) would otherwise push the human one out of the window
+# and make the issue jump from fresh to stale — activity reading as *staleness*.
+# Commits keep ``last: 1``: a push's own date is the signal and bots do not
+# interleave commits the way they interleave comments.
+#
+# ``mergedAt``/``mergedBy`` count too: someone merging the fix is the most
+# decisive move there is on the issue it closes. Both are scalars, so they ride
+# along free.
+PR_ACTIVITY_QUERY = """
+query($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on PullRequest {
+      id
+      mergedAt
+      mergedBy { login __typename }
       commits(last: 1) { nodes { commit { committedDate author { user { login } } } } }
-      reviews(last: 1) { nodes { submittedAt author { login __typename } } }
-      comments(last: 1) { nodes { createdAt author { login __typename } } }
+      reviews(last: 5) { nodes { submittedAt author { login __typename } } }
+      comments(last: 5) { nodes { createdAt author { login __typename } } }
     }
   }
 }
 """
+
+# GitHub caps ``nodes(ids:)`` at 100 ids per call.
+_PR_BATCH = 100
+
+# The activity keys :func:`attach_linked_pr_activity` grafts onto a PR ref, and
+# so the keys ``plate.issues.model`` reads back off it.
+_PR_ACTIVITY_KEYS = ("mergedAt", "mergedBy", "commits", "reviews", "comments")
 
 # One repo-wide query, filtered to the current user server-side. Sub-issue
 # fields (``parent``, ``subIssuesSummary``) are GraphQL-only — they are not in
@@ -86,7 +122,8 @@ fragment ActivityFields on Issue {
 # It is fetched only on owned issues, not on context ancestors, which carry no
 # PR marker. ``includeClosedPrs: true`` deliberately returns closed/merged PRs
 # too so the renderer can distinguish a live fix from a landed or dead one. It
-# lives in ``ActivityFields`` (above) with the issue's comments.
+# lives in ``ActivityFields`` (above) with the issue's comments, and carries the
+# node ``id`` that the second fetch (``PR_ACTIVITY_QUERY``) keys on.
 ISSUE_QUERY = (
     _ACTIVITY_FRAGMENT
     + """
@@ -141,8 +178,94 @@ def _search_issues(
     count (used only for the truncation note) — see :func:`fetch_owner_issues`
     for why this can exceed what pagination ever delivers — and ``viewer`` is
     the authenticated login from the document's ``viewer { login }`` root.
+
+    The linked PRs come back from the search as bare refs; their activity is
+    grafted on by the second fetch before the issues are returned, so callers
+    (and the whole model) see one complete payload either way.
     """
-    return gh.search_paginated_with_viewer(ISSUE_QUERY, query_str, limit, error_context)
+    issues, total, viewer = gh.search_paginated_with_viewer(
+        ISSUE_QUERY, query_str, limit, error_context
+    )
+    attach_linked_pr_activity(issues, error_context)
+    return issues, total, viewer
+
+
+def _linked_pr_refs(
+    issues: Sequence[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """``{node id: every ref carrying that id}`` across ``issues``.
+
+    A list per id, not one ref: two issues can link the same PR, and each of
+    their copies needs the activity grafted onto it.
+    """
+    refs: dict[str, list[dict[str, Any]]] = {}
+    for issue in issues:
+        if not isinstance(issue, dict):
+            continue
+        connection = issue.get("closedByPullRequestsReferences")
+        if isinstance(connection, dict):
+            connection = connection.get("nodes")
+        if not isinstance(connection, list):
+            continue
+        for ref in connection:
+            if not isinstance(ref, dict):
+                continue
+            node_id = ref.get("id")
+            if isinstance(node_id, str) and node_id:
+                refs.setdefault(node_id, []).append(ref)
+    return refs
+
+
+def attach_linked_pr_activity(
+    issues: Sequence[dict[str, Any]], error_context: str
+) -> None:
+    """Graft each linked PR's activity onto ``issues``' PR refs, in place.
+
+    The second half of the D17 fetch: the search returns the refs, this fills
+    in the commit/review/comment/merge activity that the human-move signal
+    reads off them. Mutating the refs — rather than handing the model a side
+    table — keeps every payload the model sees the same shape, whether it came
+    from the Issues search, the sprint board, or a test fixture.
+
+    A no-op when nothing is linked, which is the common case and the reason
+    this is a separate request at all: no ids, no round trip, no cost.
+
+    Raises :class:`~plate.core.gh.PlateError` if the fetch fails. Splitting one
+    query into two must not also turn a hard failure into a silently wrong age:
+    when the activity was nested in the search, losing it lost the whole view,
+    and it still does.
+    """
+    refs = _linked_pr_refs(issues)
+    if not refs:
+        return
+    ids = list(refs)
+    try:
+        for start in range(0, len(ids), _PR_BATCH):
+            batch = ids[start : start + _PR_BATCH]
+            gh.progress(f"Fetching linked pull requests for {error_context}…")
+            args = ["gh", "api", "graphql", "-f", f"query={PR_ACTIVITY_QUERY}"]
+            args += [arg for node_id in batch for arg in ("-f", f"ids[]={node_id}")]
+            result = gh.run_command(args)
+            if result.returncode != 0:
+                raise gh.PlateError(
+                    f"gh failed to fetch linked pull requests for "
+                    f"{error_context}:\n{result.stderr.strip()}"
+                    f"{gh.rate_limit_hint(result.stderr)}"
+                )
+            try:
+                payload = json.loads(result.stdout)
+            except json.JSONDecodeError as exc:
+                raise gh.PlateError(f"Could not parse gh response: {exc}") from exc
+            if payload.get("errors"):
+                raise gh.PlateError("GraphQL error: " + json.dumps(payload["errors"]))
+            for node in (payload.get("data") or {}).get("nodes") or []:
+                if not isinstance(node, dict):
+                    continue
+                activity = {k: node.get(k) for k in _PR_ACTIVITY_KEYS if k in node}
+                for ref in refs.get(str(node.get("id")), ()):
+                    ref.update(activity)
+    finally:
+        gh.progress_clear()
 
 
 def fetch_assigned_issues(
@@ -313,6 +436,9 @@ def fetch_sprint_items(
     Returns ``(items, viewer)`` — ``viewer`` is the authenticated login from
     the query's ``viewer { login }`` root, taken from whichever page carries
     it (every page does; last one wins).
+
+    Board items go through the same second fetch as the Issues search, so the
+    sprint view's staleness reads exactly what the other views read (D17).
     """
     query_str = _sprint_query(owner, owner_type, number, sprint_field, status_field)
     q = sprint_filter(sprint_field)
@@ -363,11 +489,20 @@ def fetch_sprint_items(
         items.extend(node for node in (connection.get("nodes") or []) if node)
 
         if len(items) >= SPRINT_ITEM_CAP:
-            return items[:SPRINT_ITEM_CAP], viewer
+            items = items[:SPRINT_ITEM_CAP]
+            break
         page = connection.get("pageInfo") or {}
         cursor = page.get("endCursor")
         if not page.get("hasNextPage") or not cursor:
-            return items, viewer
+            break
+
+    contents = [
+        item["content"]
+        for item in items
+        if isinstance(item.get("content"), dict)  # PR and draft items have none
+    ]
+    attach_linked_pr_activity(contents, f"project {owner}/{number}")
+    return items, viewer
 
 
 # Board-field validation. Before fetching sprint items we ask the board what

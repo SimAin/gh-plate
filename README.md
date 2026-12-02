@@ -122,12 +122,13 @@ The other columns carry the detail (for your own issues; blank on context rows):
 
 - **Age** — time since the last *human* move (`3d`, `4w`, `5mo`, `2y`), rose
   once stale. A move is the issue's opening post, a comment, or a commit,
-  review or comment on a PR linked to it — so an issue whose fix is in flight
-  stays fresh with no discussion on it. Bot activity never counts, and neither
-  do relabelling, reassigning or edits. An issue only bots have touched falls
-  back to its last update. Issues sort freshest-first on the same figure. It
-  counts whole elapsed days, not calendar days, so a move made late yesterday
-  can still read `0d`.
+  review, comment or merge on a PR linked to it — so an issue whose fix is in
+  flight stays fresh with no discussion on it, and one whose fix just landed
+  reads from the merge. Bot activity never counts, and neither do relabelling,
+  reassigning or edits. An issue only bots have touched falls back to its last
+  update. Issues sort freshest-first on the same figure. It counts whole
+  elapsed days, not calendar days, so a move made late yesterday can still
+  read `0d`.
 - **Labels** — the raw label set, dimmed, `:emoji:` shortcodes stripped. Whole
   labels are packed into the column with a `+N` count for any that don't fit
   (e.g. `security +1`), so it stays a clean context indicator. `--format
@@ -461,7 +462,7 @@ present, null when it doesn't apply to the view:
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "command": "issues",
   "view": "assigned",
   "generated_at": "2026-08-28T10:40:00Z",
@@ -504,7 +505,9 @@ present, null when it doesn't apply to the view:
   and the array length, not stdout for a sentence.
 - Field names match the model's dataclasses and are meant to be stable:
   `schema` is bumped only if an existing key changes meaning or disappears;
-  new keys may appear without a bump.
+  new keys may appear without a bump. **`schema: 2`** is the current version —
+  issue `age_days` changed from "days since last update" to "days since the
+  last human move", and reads `null` on a `context: true` row.
 
 ## Special labels (configuration)
 
