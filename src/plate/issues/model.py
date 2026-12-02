@@ -696,6 +696,30 @@ def _field_value(item: dict[str, Any], key: str, subkey: str) -> str | None:
     return None
 
 
+def sprint_issue_content(item: dict[str, Any], repo: str) -> dict[str, Any] | None:
+    """``item``'s issue content if the sprint view renders it, else ``None``.
+
+    The one test of what a board item must be to reach the screen: in the
+    current iteration, an issue rather than a PR or a draft, and in ``repo``.
+    Both ends of the sprint fetch ask it — ``github.fetch_sprint_items`` to
+    decide whose linked PRs are worth a second request, this module to decide
+    what becomes a row — so the fetch cannot pay for, or fail on, an item the
+    view was always going to drop.
+
+    The iteration check is belt-and-braces (#2): under a correct ``@current``
+    filter every item carries an iteration value, so one that doesn't was never
+    really matched by the sprint filter and must not read as "this sprint".
+    """
+    if _field_value(item, "iteration", "title") is None:
+        return None
+    content = item.get("content")
+    if not isinstance(content, dict) or content.get("__typename") != "Issue":
+        return None
+    if (content.get("repository") or {}).get("nameWithOwner") != repo:
+        return None
+    return content
+
+
 def build_sprint_view(
     items: list[dict[str, Any]],
     *,
@@ -707,10 +731,12 @@ def build_sprint_view(
 ) -> SprintView:
     """Project board items -> a :class:`SprintView` of three sorted buckets.
 
-    Non-issue items (PRs, drafts) and items belonging to a different repository
-    than ``repo`` are dropped — the board can span repos. The sprint title is the
-    iteration value of the first surviving item. Each bucket sorts active-first by
-    ``status_order`` (ties by issue number, descending).
+    Items the view does not render — non-issues (PRs, drafts), other repos' work
+    on a board that spans repos, anything the ``@current`` filter did not really
+    match — are dropped by :func:`sprint_issue_content`, which the fetch layer
+    shares. The sprint title is the iteration value of the first surviving item.
+    Each bucket sorts active-first by ``status_order`` (ties by issue number,
+    descending).
     """
     # The sprint title comes from any item's iteration value — read it before the
     # repo/issue filtering so an active-but-empty sprint (a real iteration with no
@@ -724,16 +750,8 @@ def build_sprint_view(
 
     rows: list[SprintRow] = []
     for item in items:
-        # Belt-and-braces (#2): under a correct ``@current`` filter every item
-        # carries an iteration value, so one that doesn't wasn't really matched
-        # by the sprint filter — drop it rather than render it as "this sprint".
-        if _field_value(item, "iteration", "title") is None:
-            continue
-        content = item.get("content") or {}
-        if content.get("__typename") != "Issue":
-            continue
-        repo_name = (content.get("repository") or {}).get("nameWithOwner")
-        if repo_name != repo:
+        content = sprint_issue_content(item, repo)
+        if content is None:
             continue
         assignees = _assignees(content)
         age = human_move_days(content, now)

@@ -533,14 +533,17 @@ the PR definition does not transfer whole. Three choices fill the gap:
   stale), and human timeline events such as assignment, reopening and labels
   (D11 already rejected `timelineItems` as heavy for marginal coverage, and
   label churn is the noise being removed).
-- **Five comments, not one — on the issue *and* on each linked PR.** With
-  `last: 1`, one bot comment (a stale-bot nudge, a CI report, a coverage bot)
-  hides the human reply beneath it. On a linked PR that is not a corner case
-  but the norm, and it inverts the signal: a bot replying made an issue jump
-  from `1d` to `40d` and stale, so *activity* read as staleness. Reviews take
-  `last: 5` for the same reason. Commits keep `last: 1` — a push's own date is
-  the signal, and bots do not interleave commits the way they interleave
-  comments.
+- **Five of each activity source, not one — on the issue *and* on each linked
+  PR.** With `last: 1`, one bot event (a stale-bot nudge, a CI report, a
+  coverage bot, an autofix push) is the entire window, contributes nothing, and
+  leaves the issue reading as old as its opening post. On a linked PR that is
+  not a corner case but the norm, and it inverts the signal: a bot answering a
+  human made an issue jump from `1d` to `40d` and stale, so *activity* read as
+  staleness. Commits were the last to get the wider window, held back on the
+  reasoning that a push's own date is the signal and that bots interleave
+  comments but not commits — wrong on the second half, since pre-commit
+  autofixes and release tooling push onto a PR as readily as a CI bot comments
+  on one. Five of each costs what one did: 3 points for a full 100-PR batch.
 
 **Two fetches, not one — the cost that forced it:** nesting each linked PR's
 three activity connections inside the Issues search multiplied them across 10
@@ -550,8 +553,15 @@ linked PR — which was true of all 85 open issues measured. So the linked PRs'
 activity moved to a second, batched `nodes(ids:)` request, keyed on the node
 `id` the search already returns: **4 points** for the issue page, **3** for a
 *full* 100-PR batch, and no request at all when nothing is linked. Two round
-trips at ~5 points beat one at 34. The extra request is not best-effort: if it
-fails the view fails, exactly as it did when the activity was nested, because
+trips at ~5 points beat one at 34. It asks only about the PRs linked to issues
+the view will actually render — a sprint board spans repos and iterations, so
+one shared predicate decides what reaches the screen and the fetch cannot pay
+for, or fail on, an item the view was always going to drop. A transient 5xx is
+retried under the same shared policy the search runs on, since one 502 on the
+second request must not fail a view the first would have survived; the batch is
+resent whole rather than shrunk like a search page, there being nothing to make
+cheaper at 3 points. Past that the extra request is not best-effort: if it fails
+the view fails, exactly as it did when the activity was nested, because
 splitting the query must not quietly turn a hard failure into a wrong age.
 
 **Consequence:** `is_bot_actor` and `connection_nodes` move from
@@ -566,8 +576,8 @@ Their `updatedAt` bumps whenever a sub-issue changes, and folded into a
 subtree's minimum it floated every context-headed cluster. No `Last` column is
 added, unlike D11: issues have no whose-move direction to show, and column load
 on narrow terminals is still an open question. **Known caveats, accepted:** an
-issue whose five latest comments are all bots, on the issue and on every linked
-PR, reads as old as its last visible human move; `committedDate` survives
+issue whose five latest events are all bots, on the issue and on every source
+of every linked PR, reads as old as its last visible human move; `committedDate` survives
 rebases with old dates (as in D11); and `--limit` truncation still selects on
 `updatedAt`, since the search API has no field to sort the human move on, so an
 issue kept fresh only by its linked PR is among the first dropped.

@@ -16,7 +16,7 @@ from typing import Any
 from plate.core import gh
 from plate.core.text import compact_text
 
-from .model import normalize_status, strip_emoji
+from .model import normalize_status, sprint_issue_content, strip_emoji
 
 # ``ActivityFields`` is what the human-move signal (D17) reads off the issue
 # itself: its opening post and latest comments. The Issues search and the board
@@ -55,11 +55,15 @@ fragment ActivityFields on Issue {
 # is skipped outright when nothing is linked, so the owner view went from 34 to
 # 4 points per page in the measurement that drove this shape.
 #
-# ``last: 5`` on reviews and comments, not ``last: 1``: a single bot reply (a CI
-# report, a coverage bot) would otherwise push the human one out of the window
-# and make the issue jump from fresh to stale — activity reading as *staleness*.
-# Commits keep ``last: 1``: a push's own date is the signal and bots do not
-# interleave commits the way they interleave comments.
+# ``last: 5`` on all three activity sources, not ``last: 1``: a single bot event
+# (a CI report, a coverage bot, an autofix push) would otherwise be the whole
+# window, contribute nothing, and leave the issue reading as old as its opening
+# post — so a bot answering a human yesterday made the issue jump from ``1d`` to
+# ``40d`` and stale, with *activity* reading as staleness. Commits were the last
+# to get the wider window, on the mistaken reasoning that bots interleave
+# comments but not pushes; pre-commit autofixes and release tooling push onto a
+# PR as readily as a CI bot comments on one. Five of each costs the same 3 points
+# as one (84 PRs, measured).
 #
 # ``mergedAt``/``mergedBy`` count too: someone merging the fix is the most
 # decisive move there is on the issue it closes. Both are scalars, so they ride
@@ -71,7 +75,7 @@ query($ids: [ID!]!) {
       id
       mergedAt
       mergedBy { login __typename }
-      commits(last: 1) { nodes { commit { committedDate author { user { login } } } } }
+      commits(last: 5) { nodes { commit { committedDate author { user { login } } } } }
       reviews(last: 5) { nodes { submittedAt author { login __typename } } }
       comments(last: 5) { nodes { createdAt author { login __typename } } }
     }
@@ -216,6 +220,56 @@ def _linked_pr_refs(
     return refs
 
 
+def _fetch_pr_activity(batch: Sequence[str], error_context: str) -> list[Any]:
+    """The nodes :data:`PR_ACTIVITY_QUERY` answers with for one batch of ids.
+
+    Raises :class:`~plate.core.gh.PlateError` on any failure that survives the
+    retries. Transient 5xx answers are retried on :mod:`plate.core.gh`'s policy,
+    the same one the Issues search itself runs under: without it a single 502
+    on this second request failed a view the search would have survived. The
+    batch is *not* shrunk between attempts the way a search page is — a full
+    100-PR batch costs 3 points, so a 502 here is a blip rather than GitHub
+    timing out something too expensive, and there is nothing to make cheaper.
+    """
+
+    def batch_args() -> list[str]:
+        gh.progress(f"Fetching linked pull requests for {error_context}…")
+        args = ["gh", "api", "graphql", "-f", f"query={PR_ACTIVITY_QUERY}"]
+        args += [arg for node_id in batch for arg in ("-f", f"ids[]={node_id}")]
+        return args
+
+    def announce_retry(status: str, attempt: int) -> None:
+        if attempt < gh.MAX_ATTEMPTS:
+            gh.progress(
+                f"GitHub answered HTTP {status} — retrying the linked pull "
+                f"requests for {error_context} "
+                f"(attempt {attempt + 1}/{gh.MAX_ATTEMPTS})…"
+            )
+
+    attempt = gh.run_gh_with_retry(batch_args, on_transient=announce_retry)
+    if attempt.exhausted:
+        raise gh.PlateError(
+            f"gh failed to fetch linked pull requests for {error_context}: "
+            f"GitHub answered HTTP {attempt.status} on {gh.MAX_ATTEMPTS} "
+            "attempts.\nThat status is usually GitHub failing transiently. "
+            "Wait a moment and rerun."
+        )
+    result = attempt.result
+    if result.returncode != 0:
+        raise gh.PlateError(
+            f"gh failed to fetch linked pull requests for "
+            f"{error_context}:\n{result.stderr.strip()}"
+            f"{gh.rate_limit_hint(result.stderr)}"
+        )
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise gh.PlateError(f"Could not parse gh response: {exc}") from exc
+    if payload.get("errors"):
+        raise gh.PlateError("GraphQL error: " + json.dumps(payload["errors"]))
+    return (payload.get("data") or {}).get("nodes") or []
+
+
 def attach_linked_pr_activity(
     issues: Sequence[dict[str, Any]], error_context: str
 ) -> None:
@@ -230,10 +284,13 @@ def attach_linked_pr_activity(
     A no-op when nothing is linked, which is the common case and the reason
     this is a separate request at all: no ids, no round trip, no cost.
 
-    Raises :class:`~plate.core.gh.PlateError` if the fetch fails. Splitting one
-    query into two must not also turn a hard failure into a silently wrong age:
-    when the activity was nested in the search, losing it lost the whole view,
-    and it still does.
+    Raises :class:`~plate.core.gh.PlateError` if the fetch fails, a transient
+    5xx having been retried first (see :func:`_fetch_pr_activity`). Splitting
+    one query into two must not also turn a hard failure into a silently wrong
+    age: when the activity was nested in the search, losing it lost the whole
+    view, and it still does. What ``issues`` holds decides what that costs —
+    callers pass only the issues their view will render, so no view fails over
+    a PR linked to an issue nobody was going to see.
     """
     refs = _linked_pr_refs(issues)
     if not refs:
@@ -242,23 +299,7 @@ def attach_linked_pr_activity(
     try:
         for start in range(0, len(ids), _PR_BATCH):
             batch = ids[start : start + _PR_BATCH]
-            gh.progress(f"Fetching linked pull requests for {error_context}…")
-            args = ["gh", "api", "graphql", "-f", f"query={PR_ACTIVITY_QUERY}"]
-            args += [arg for node_id in batch for arg in ("-f", f"ids[]={node_id}")]
-            result = gh.run_command(args)
-            if result.returncode != 0:
-                raise gh.PlateError(
-                    f"gh failed to fetch linked pull requests for "
-                    f"{error_context}:\n{result.stderr.strip()}"
-                    f"{gh.rate_limit_hint(result.stderr)}"
-                )
-            try:
-                payload = json.loads(result.stdout)
-            except json.JSONDecodeError as exc:
-                raise gh.PlateError(f"Could not parse gh response: {exc}") from exc
-            if payload.get("errors"):
-                raise gh.PlateError("GraphQL error: " + json.dumps(payload["errors"]))
-            for node in (payload.get("data") or {}).get("nodes") or []:
+            for node in _fetch_pr_activity(batch, error_context):
                 if not isinstance(node, dict):
                     continue
                 activity = {k: node.get(k) for k in _PR_ACTIVITY_KEYS if k in node}
@@ -430,6 +471,8 @@ def fetch_sprint_items(
     number: int,
     sprint_field: str,
     status_field: str,
+    *,
+    repo: str,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Current-sprint items of a Projects v2 board, paginating as needed.
 
@@ -438,7 +481,12 @@ def fetch_sprint_items(
     it (every page does; last one wins).
 
     Board items go through the same second fetch as the Issues search, so the
-    sprint view's staleness reads exactly what the other views read (D17).
+    sprint view's staleness reads exactly what the other views read (D17) — but
+    only the items ``repo``'s sprint view will actually render, which is why
+    this needs telling which repo it is fetching for. A board can span repos and
+    carry items the ``@current`` filter never matched; fetching their linked
+    PRs' activity bought nothing and, since that fetch is fatal, let another
+    repo's unreachable PR take down this repo's sprint.
     """
     query_str = _sprint_query(owner, owner_type, number, sprint_field, status_field)
     q = sprint_filter(sprint_field)
@@ -497,9 +545,9 @@ def fetch_sprint_items(
             break
 
     contents = [
-        item["content"]
+        content
         for item in items
-        if isinstance(item.get("content"), dict)  # PR and draft items have none
+        if (content := sprint_issue_content(item, repo)) is not None
     ]
     attach_linked_pr_activity(contents, f"project {owner}/{number}")
     return items, viewer

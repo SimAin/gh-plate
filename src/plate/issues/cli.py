@@ -292,6 +292,7 @@ def _run_sprint(args: argparse.Namespace, cfg: config.Config, repo: str) -> int:
         project.number,
         project.sprint_field,
         project.status_field,
+        repo=repo,
     )
     now = datetime.now(UTC)
     login = _require_login(viewer)

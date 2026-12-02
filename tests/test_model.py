@@ -158,21 +158,20 @@ def _pr(
     state: str,
     *,
     draft: bool = False,
-    commit: tuple[int, str] | None = None,
+    commits: list[tuple[int, str]] | None = None,
     reviews: list[tuple[int, dict[str, Any]]] | None = None,
     comments: list[tuple[int, dict[str, Any]]] | None = None,
     merged: tuple[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """A linked-PR node, shaped as ``attach_linked_pr_activity`` grafts it.
 
-    Each activity source is ``(days_ago, who)``; ``reviews`` and ``comments``
-    take a list, oldest first, because the query fetches five of each. A commit
-    names its author by bare login — the query selects ``author { user { login
-    } }`` there, with no ``__typename`` to read.
+    Each activity source is ``(days_ago, who)``; ``commits``, ``reviews`` and
+    ``comments`` take a list, oldest first, because the query fetches five of
+    each. A commit names its author by bare login — the query selects ``author
+    { user { login } }`` there, with no ``__typename`` to read.
     """
     pr: dict[str, Any] = {"number": number, "state": state, "isDraft": draft}
-    if commit is not None:
-        days, login = commit
+    if commits is not None:
         pr["commits"] = {
             "nodes": [
                 {
@@ -181,6 +180,7 @@ def _pr(
                         "author": {"user": {"login": login}},
                     }
                 }
+                for days, login in commits
             ]
         }
     if reviews is not None:
@@ -287,7 +287,7 @@ def test_fix_in_flight_on_a_linked_pr_is_a_move() -> None:
         updated_days_ago=30,
         created_days_ago=30,
         author=HUMAN,
-        prs=[_pr(41, "OPEN", commit=(0, "alice"))],
+        prs=[_pr(41, "OPEN", commits=[(0, "alice")])],
     )
     row = index([issue])[k(1)]
     assert (row.age_days, row.is_stale) == (0, False)
@@ -316,7 +316,7 @@ def test_merged_linked_pr_still_counts_as_a_move() -> None:
         1,
         created_days_ago=30,
         author=HUMAN,
-        prs=[_pr(41, "MERGED", commit=(2, "alice"))],
+        prs=[_pr(41, "MERGED", commits=[(2, "alice")])],
     )
     row = index([issue])[k(1)]
     assert (row.age_days, row.pr_state) == (2, model.PR_MERGED)
@@ -327,7 +327,7 @@ def test_bot_activity_on_a_linked_pr_is_not_a_move() -> None:
         1,
         created_days_ago=40,
         author=HUMAN,
-        prs=[_pr(41, "OPEN", commit=(1, "dependabot[bot]"), reviews=[(1, BOT)])],
+        prs=[_pr(41, "OPEN", commits=[(1, "dependabot[bot]")], reviews=[(1, BOT)])],
     )
     assert index([issue])[k(1)].age_days == 40
 
@@ -339,7 +339,7 @@ def test_latest_source_wins_across_issue_and_linked_prs() -> None:
         author=HUMAN,
         comment_events=[(20, HUMAN)],
         prs=[
-            _pr(41, "CLOSED", commit=(15, "alice")),
+            _pr(41, "CLOSED", commits=[(15, "alice")]),
             _pr(42, "OPEN", reviews=[(9, HUMAN)]),
         ],
     )
@@ -373,6 +373,22 @@ def test_bot_review_on_a_linked_pr_does_not_bury_the_human_one() -> None:
     assert index([issue])[k(1)].age_days == 3
 
 
+def test_a_bot_push_on_a_linked_pr_does_not_bury_the_human_commit() -> None:
+    # The same hole on the commits connection, and the last one closed: an
+    # autofix workflow pushing after yesterday's human commit was the entire
+    # `last: 1` window, so the commit contributed nothing and the issue read
+    # back to its opening post — 40d and stale, the day after a person worked
+    # on the fix.
+    issue = make_issue(
+        1,
+        created_days_ago=40,
+        author=HUMAN,
+        prs=[_pr(41, "OPEN", commits=[(1, "alice"), (0, "github-actions[bot]")])],
+    )
+    row = index([issue])[k(1)]
+    assert (row.age_days, row.is_stale) == (1, False)
+
+
 def test_merging_the_fix_is_a_move() -> None:
     # The most decisive move on an issue: its fix landed. Without mergedAt the
     # row read back to the PR's last commit, which can be weeks earlier.
@@ -381,7 +397,7 @@ def test_merging_the_fix_is_a_move() -> None:
         updated_days_ago=2,
         created_days_ago=60,
         author=HUMAN,
-        prs=[_pr(41, "MERGED", commit=(30, "alice"), merged=(2, HUMAN))],
+        prs=[_pr(41, "MERGED", commits=[(30, "alice")], merged=(2, HUMAN))],
     )
     row = index([issue])[k(1)]
     assert (row.age_days, row.is_stale) == (2, False)
@@ -393,7 +409,7 @@ def test_a_bot_merge_is_not_a_move() -> None:
         1,
         created_days_ago=40,
         author=HUMAN,
-        prs=[_pr(41, "MERGED", commit=(30, "alice"), merged=(1, BOT))],
+        prs=[_pr(41, "MERGED", commits=[(30, "alice")], merged=(1, BOT))],
     )
     assert index([issue])[k(1)].age_days == 30
 
@@ -922,7 +938,7 @@ def test_sprint_staleness_reads_the_human_move() -> None:
                 updated_days_ago=40,
                 created_days_ago=40,
                 author=HUMAN,
-                prs=[_pr(10, "OPEN", commit=(1, "alice"))],
+                prs=[_pr(10, "OPEN", commits=[(1, "alice")])],
             ),
         ]
     )
