@@ -385,6 +385,22 @@ def test_pr_owner_query_carries_repository_and_pr_fields() -> None:
         assert field in github.PR_OWNER_QUERY
 
 
+@pytest.mark.parametrize(
+    "query",
+    [github.PR_QUERY, github.PR_TIMELINE_QUERY, github.PR_OWNER_QUERY],
+    ids=["repo", "timeline", "owner"],
+)
+@pytest.mark.parametrize("connection", ["commits", "reviews", "comments"])
+def test_activity_connections_fetch_a_five_node_window(
+    query: str, connection: str
+) -> None:
+    # Every document must ask for the whole window: with one node a bot event
+    # on top of a human one leaves the source contributing nothing, and the
+    # model cannot recover what was never fetched (D11).
+    assert f"{connection}(last: 5)" in query
+    assert f"{connection}(last: 1)" not in query
+
+
 # --- timeline query variant -----------------------------------------------------
 
 

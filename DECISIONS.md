@@ -279,7 +279,7 @@ stays (it serves statusOrder matching, #7); its retirement is a follow-up.
 **`Last`** column shows **days since the last *human* activity**, taken as the
 max across three activity sources: `commits(last: 5)` (whose head node is
 already fetched for the CI rollup), `reviews(last: 5)` and `comments(last: 5)`,
-each read back from its newest node until a non-bot made the move. Direction
+each contributing its latest non-bot event by timestamp. Direction
 is viewer-relative and carried by **weight, not colour**: `Last` renders full
 weight when the other side moved last (the days are *your* lag — respond on
 your PR, review on a to-review PR) and dim when you moved last. Rose still
@@ -304,14 +304,17 @@ were first fetched `last: 1`, on the reasoning that a source's trailing event
 *is* its signal. It isn't, when a bot lands on top of a human: the bot is
 excluded, the source then contributes nothing at all, and `Last` falls back to
 an *older* source, so the PR reads older the day after a person worked on it —
-activity reading as staleness. Five nodes per source fix it, walked back from
-the newest to the first non-bot rather than taken as a plain max: these sources
-carry the actor's login for the whose-move direction, so the walk has to return
-*which* human moved, not just when. A source is empty only when its whole
-window is bots, leaving the bot-only fallback intact. Five cost what one did
-(6 points for a 100-PR page on both queries, 7 with `--timeline`), and the CI
-rollup moves with the window — the head commit is the *last* fetched node, not
-the first.
+activity reading as staleness. Five nodes per source fix it, each contributing
+the latest non-bot event in its window along with that actor's login, which the
+whose-move direction needs. Selected **by timestamp, not by position**: commits
+arrive in branch order, so a rebase or a cherry-pick can leave an older
+`committedDate` after a newer one, and reading the last non-bot node then
+credits the wrong person and calls a PR stale that someone pushed to yesterday.
+The CI rollup is the exception that stays positional — the branch head is
+wherever the history ends, whatever its date — so `check_state` reads the last
+node of the window. A source is empty only when its whole window is bots,
+leaving the bot-only fallback intact. Five cost what one did: 6 points for a
+100-PR page on both queries, 7 with `--timeline`.
 
 **Consequence:** Both queries gain `createdAt` and the two extra activity
 connections (same round trip); `PrRow` gains `last_activity_days` /

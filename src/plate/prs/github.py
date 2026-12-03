@@ -29,8 +29,9 @@ from plate.core import gh
 # three: one bot event would be the whole window, leaving the source to
 # contribute nothing. The width is free — D11 has the measurements.
 #
-# Nodes come back oldest first, so the head commit, whose statusCheckRollup is
-# the CI verdict, is the last of the five.
+# Nodes come back in branch order, so the last of the five is the branch head,
+# whose statusCheckRollup is the CI verdict. It is not necessarily the newest
+# by date — a rebase can leave an older committedDate last.
 #
 # The template's __EXTRA_FIELDS__ slot lets the --timeline variant add its
 # per-node events connection; the plain query carries no trace of it.

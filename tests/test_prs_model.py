@@ -451,6 +451,34 @@ def test_a_bot_push_does_not_bury_the_human_commit() -> None:
     assert rows[0].is_stale is False
 
 
+def test_the_latest_human_commit_wins_over_a_later_node_with_an_older_date() -> None:
+    # Commits arrive in branch order, not date order, so a rebase or a
+    # cherry-pick can put an older committedDate after a newer one. Reading the
+    # last non-bot node called this PR stale and credited bob, the day after
+    # alice pushed to it.
+    now = datetime(2026, 6, 19, tzinfo=UTC)
+    rows = model.normalize_rows(
+        [
+            pr(
+                1,
+                "Rebased onto an older commit",
+                ["alice"],
+                commit_events=[
+                    (_iso(now, 1), "alice"),
+                    (_iso(now, 32), "bob"),
+                    (_iso(now, 0), "github-actions[bot]"),
+                ],
+            )
+        ],
+        "bob",
+        now=now,
+    )
+    assert rows[0].last_commit_days == 1
+    # alice moved last, not the viewer: crediting bob would flip this to True.
+    assert rows[0].last_activity_mine is False
+    assert rows[0].is_stale is False
+
+
 def test_an_all_bot_window_still_empties_its_channel() -> None:
     # Five bot events are still no human move, so the wider window must
     # leave the updatedAt fallback — and its missing direction — intact.
