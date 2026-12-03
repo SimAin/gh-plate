@@ -139,16 +139,11 @@ def age_in_days(updated_at: Any, now: datetime | None) -> int | None:
 def _activity_candidates(issue: dict[str, Any]) -> list[tuple[Any, Any]]:
     """Every ``(timestamp, author)`` the human-move signal weighs for ``issue``.
 
-    The issue's opening post and latest comments, plus each linked PR's last
-    commit, its recent reviews and comments, and its merge — what the fetch
-    layer's ``ActivityFields`` fragment and ``PR_ACTIVITY_QUERY`` request
-    between them. Every linked PR counts whatever its state: merging the fix is
-    the most decisive move there is on the issue it closes, and the
-    merged-but-still-open nudge is the linked-PR marker's job, not staleness's.
-
-    A ref whose activity never arrived (no second fetch, or a fixture that
-    predates it) contributes nothing and falls through to the issue's own
-    comments, rather than reading as a PR with no activity.
+    Its opening post and comments, plus every linked PR's commits, reviews,
+    comments and merge, whatever that PR's state. A ref whose activity never
+    arrived (no second fetch, or an older fixture) contributes nothing and
+    falls through to the issue's own comments, rather than reading as a PR with
+    no activity at all.
     """
     candidates: list[tuple[Any, Any]] = [(issue.get("createdAt"), issue.get("author"))]
     for node in connection_nodes(issue.get("comments")):
@@ -701,10 +696,8 @@ def sprint_issue_content(item: dict[str, Any], repo: str) -> dict[str, Any] | No
 
     The one test of what a board item must be to reach the screen: in the
     current iteration, an issue rather than a PR or a draft, and in ``repo``.
-    Both ends of the sprint fetch ask it — ``github.fetch_sprint_items`` to
-    decide whose linked PRs are worth a second request, this module to decide
-    what becomes a row — so the fetch cannot pay for, or fail on, an item the
-    view was always going to drop.
+    Both ends of the sprint fetch ask it, so the fetch cannot pay for, or fail
+    on, an item the view was always going to drop.
 
     The iteration check is belt-and-braces (#2): under a correct ``@current``
     filter every item carries an iteration value, so one that doesn't was never

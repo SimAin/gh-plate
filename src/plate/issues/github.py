@@ -18,19 +18,14 @@ from plate.core.text import compact_text
 
 from .model import normalize_status, sprint_issue_content, strip_emoji
 
-# ``ActivityFields`` is what the human-move signal (D17) reads off the issue
-# itself: its opening post and latest comments. The Issues search and the board
-# query both spread it, so staleness reads the same however an issue reached the
-# view. GraphQL fragments are per document, so each query string carries its own
-# copy of this text.
+# What the human-move signal (D17) reads off the issue itself. The Issues
+# search and the board query both spread it, so staleness reads the same
+# however an issue reached the view; GraphQL fragments are per document, so
+# each query carries its own copy. ``totalCount`` is for the Cmt column.
 #
-# Five comments, not one: a single bot comment (a stale-bot nudge, a CI report)
-# would otherwise hide the human comment beneath it, and the issue would read as
-# old as its opening post. ``totalCount`` rides along for the Cmt column.
-#
-# A linked PR's own activity is *not* nested here, only its node ``id``. Nesting
-# it cost 31 of the 34 points a page of 100 issues scored, paid on every page
-# whether or not a single issue had a linked PR — see ``PR_ACTIVITY_QUERY``.
+# Five comments, not one: a bot nudge on top must not bury the human comment
+# beneath it. A linked PR's activity is deliberately not nested here, only its
+# node ``id`` — ``PR_ACTIVITY_QUERY`` fetches it in batches of up to 100.
 _ACTIVITY_FRAGMENT = """
 fragment ActivityFields on Issue {
   createdAt
@@ -45,29 +40,16 @@ fragment ActivityFields on Issue {
 }
 """
 
-# The second fetch: every linked PR's activity in one batch, keyed by node id.
+# The second fetch: every linked PR's activity, keyed by node id, batched.
 #
-# Why a second round trip. Nested under the issue search, these three
-# connections multiplied across 10 PRs × 100 issues per page and took a page
-# from 3 points (the pre-D17 query) to 34 — and the whole 31-point surcharge was
-# charged even on a page where no issue had a linked PR at all, which is the
-# common case. Batched here, a *full* 100-PR page costs 3 points and the request
-# is skipped outright when nothing is linked, so the owner view went from 34 to
-# 4 points per page in the measurement that drove this shape.
-#
-# ``last: 5`` on all three activity sources, not ``last: 1``: a single bot event
-# (a CI report, a coverage bot, an autofix push) would otherwise be the whole
-# window, contribute nothing, and leave the issue reading as old as its opening
-# post — so a bot answering a human yesterday made the issue jump from ``1d`` to
-# ``40d`` and stale, with *activity* reading as staleness. Commits were the last
-# to get the wider window, on the mistaken reasoning that bots interleave
-# comments but not pushes; pre-commit autofixes and release tooling push onto a
-# PR as readily as a CI bot comments on one. Five of each costs the same 3 points
-# as one (84 PRs, measured).
-#
-# ``mergedAt``/``mergedBy`` count too: someone merging the fix is the most
-# decisive move there is on the issue it closes. Both are scalars, so they ride
-# along free.
+# Nested under the Issues search these three connections took a page from 3
+# points to 34, charged even on the common page where nothing was linked;
+# batched here a *full* 100-PR page costs 3, and nothing is fetched when
+# nothing is linked (D17 carries the measurements). ``last: 5`` for the same
+# reason the issue's own comments take five: one bot event must not be the
+# whole window, or *activity* reads as staleness. ``mergedAt``/``mergedBy``
+# count as a move too — merging the fix is the most decisive thing that can
+# happen to the issue it closes — and are scalars, so they ride along free.
 PR_ACTIVITY_QUERY = """
 query($ids: [ID!]!) {
   nodes(ids: $ids) {
@@ -183,9 +165,8 @@ def _search_issues(
     for why this can exceed what pagination ever delivers — and ``viewer`` is
     the authenticated login from the document's ``viewer { login }`` root.
 
-    The linked PRs come back from the search as bare refs; their activity is
-    grafted on by the second fetch before the issues are returned, so callers
-    (and the whole model) see one complete payload either way.
+    Linked PRs come back as bare refs; the second fetch grafts their activity
+    on before returning, so callers always see one complete payload.
     """
     issues, total, viewer = gh.search_paginated_with_viewer(
         ISSUE_QUERY, query_str, limit, error_context
@@ -223,13 +204,11 @@ def _linked_pr_refs(
 def _fetch_pr_activity(batch: Sequence[str], error_context: str) -> list[Any]:
     """The nodes :data:`PR_ACTIVITY_QUERY` answers with for one batch of ids.
 
-    Raises :class:`~plate.core.gh.PlateError` on any failure that survives the
-    retries. Transient 5xx answers are retried on :mod:`plate.core.gh`'s policy,
-    the same one the Issues search itself runs under: without it a single 502
-    on this second request failed a view the search would have survived. The
-    batch is *not* shrunk between attempts the way a search page is — a full
-    100-PR batch costs 3 points, so a 502 here is a blip rather than GitHub
-    timing out something too expensive, and there is nothing to make cheaper.
+    Transient 5xx answers retry under :mod:`plate.core.gh`'s policy, the same
+    one the Issues search runs on; anything surviving the retries raises
+    :class:`~plate.core.gh.PlateError`. The batch is deliberately not shrunk
+    between attempts the way a search page is: a full 100-PR batch costs 3
+    points, so there is nothing here to make cheaper.
     """
 
     def batch_args() -> list[str]:
@@ -275,21 +254,16 @@ def attach_linked_pr_activity(
 ) -> None:
     """Graft each linked PR's activity onto ``issues``' PR refs, in place.
 
-    The second half of the D17 fetch: the search returns the refs, this fills
-    in the commit/review/comment/merge activity that the human-move signal
-    reads off them. Mutating the refs — rather than handing the model a side
-    table — keeps every payload the model sees the same shape, whether it came
-    from the Issues search, the sprint board, or a test fixture.
-
-    A no-op when nothing is linked, which is the common case and the reason
-    this is a separate request at all: no ids, no round trip, no cost.
+    The second half of the D17 fetch: the search returns bare refs, this fills
+    in the commit/review/comment/merge activity the human-move signal reads off
+    them. Mutating the refs rather than returning a side table keeps every
+    payload the model sees one shape, whichever view it came from. A no-op when
+    nothing is linked: no ids, no round trip, no cost.
 
     Raises :class:`~plate.core.gh.PlateError` if the fetch fails, a transient
-    5xx having been retried first (see :func:`_fetch_pr_activity`). Splitting
-    one query into two must not also turn a hard failure into a silently wrong
-    age: when the activity was nested in the search, losing it lost the whole
-    view, and it still does. What ``issues`` holds decides what that costs —
-    callers pass only the issues their view will render, so no view fails over
+    5xx having been retried first (see :func:`_fetch_pr_activity`): splitting
+    one query into two must not turn a hard failure into a silently wrong age.
+    Callers pass only the issues their view will render, so no view fails over
     a PR linked to an issue nobody was going to see.
     """
     refs = _linked_pr_refs(issues)
@@ -480,13 +454,10 @@ def fetch_sprint_items(
     the query's ``viewer { login }`` root, taken from whichever page carries
     it (every page does; last one wins).
 
-    Board items go through the same second fetch as the Issues search, so the
-    sprint view's staleness reads exactly what the other views read (D17) — but
-    only the items ``repo``'s sprint view will actually render, which is why
-    this needs telling which repo it is fetching for. A board can span repos and
-    carry items the ``@current`` filter never matched; fetching their linked
-    PRs' activity bought nothing and, since that fetch is fatal, let another
-    repo's unreachable PR take down this repo's sprint.
+    Board items take the same second fetch as the Issues search, so sprint
+    staleness reads what every other view reads (D17). ``repo`` scopes that
+    fetch to the items this view will render: a board spanning repos must not
+    make one repo's sprint pay for, or fail on, another's linked PRs.
     """
     query_str = _sprint_query(owner, owner_type, number, sprint_field, status_field)
     q = sprint_filter(sprint_field)

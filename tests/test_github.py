@@ -113,8 +113,8 @@ def test_both_issue_queries_read_the_same_activity_fields() -> None:
 
 
 def test_linked_pr_activity_is_not_nested_in_the_issue_queries() -> None:
-    # The 31-of-34 points D17 moved out: the issue fragment keeps the PR refs
-    # and the node id the batch keys on, and nothing nested under them.
+    # The issue fragment keeps the PR refs and the node id the batch keys on,
+    # and nothing nested under them — that nesting is what cost 31 of 34 points.
     assert "nodes { id number state isDraft }" in github._ACTIVITY_FRAGMENT
     for nested in ("commits(", "reviews(", "submittedAt", "mergedAt"):
         assert nested not in github._ACTIVITY_FRAGMENT
@@ -1320,9 +1320,8 @@ def test_attach_linked_pr_activity_failure_is_fatal(
 def test_attach_linked_pr_activity_retries_a_transient_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # One 502 on the second fetch used to fail a view the search itself would
-    # have survived; both now run under the shared retry policy. The batch is
-    # resent whole — there is nothing to make cheaper at 3 points.
+    # Both fetches run under the one retry policy. The batch is resent whole:
+    # there is nothing to make cheaper at 3 points.
     fake_run = _flaky_fake_run(1, _pr_activity_payload("PR_1"))
     monkeypatch.setattr(gh, "run_command", fake_run)
     monkeypatch.setattr(gh.time, "sleep", lambda seconds: None)
@@ -1408,10 +1407,8 @@ def test_fetch_sprint_items_skips_linked_prs_the_view_will_not_render(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # A shared board carries other repos' work, non-issue items, and items the
-    # @current filter never really matched — none of which reach this repo's
-    # sprint. Their linked PRs are not ours to fetch: the cost buys nothing,
-    # and since the fetch is fatal, another repo's unreachable PR took this
-    # sprint down with it.
+    # @current filter never really matched — none reach this repo's sprint, so
+    # their linked PRs are not ours to fetch or to fail on.
     fake_run = _paged_fake_run(
         [
             _sprint_payload(
