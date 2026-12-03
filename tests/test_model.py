@@ -254,8 +254,8 @@ def test_human_comment_is_a_move() -> None:
 
 
 def test_bot_comment_does_not_hide_an_earlier_human_comment() -> None:
-    # Why the fragment fetches five comments, not one: the stale-bot nudge on
-    # top must not bury the human reply beneath it.
+    # Why the fragment fetches five comments, not one: the nudge on top must
+    # not bury the human reply beneath it.
     issue = make_issue(
         1,
         updated_days_ago=1,
@@ -280,8 +280,7 @@ def test_bot_comment_alone_leaves_the_issue_as_old_as_its_opening_post() -> None
 
 def test_fix_in_flight_on_a_linked_pr_is_a_move() -> None:
     # No discussion on the issue at all, but someone pushed to its fix today.
-    # Pushing to a PR never bumps the issue's own updatedAt, which is exactly
-    # why the old reading called this issue stale.
+    # Pushing to a PR never bumps the issue's own updatedAt.
     issue = make_issue(
         1,
         updated_days_ago=30,
@@ -347,10 +346,8 @@ def test_latest_source_wins_across_issue_and_linked_prs() -> None:
 
 
 def test_bot_reply_on_a_linked_pr_does_not_bury_the_human_one() -> None:
-    # The regression that `last: 1` on a linked PR's comments allowed: a human
-    # replied on the fix yesterday, a bot replied after them, and the bot was
-    # the entire window — so the issue jumped from 1d to 40d and stale, making
-    # *activity* read as staleness. Five comments keep the human reply in view.
+    # A bot replying after the human must not be the entire window: that reads
+    # the issue back to its opening post, with *activity* reading as staleness.
     issue = make_issue(
         1,
         updated_days_ago=0,
@@ -374,11 +371,8 @@ def test_bot_review_on_a_linked_pr_does_not_bury_the_human_one() -> None:
 
 
 def test_a_bot_push_on_a_linked_pr_does_not_bury_the_human_commit() -> None:
-    # The same hole on the commits connection, and the last one closed: an
-    # autofix workflow pushing after yesterday's human commit was the entire
-    # `last: 1` window, so the commit contributed nothing and the issue read
-    # back to its opening post — 40d and stale, the day after a person worked
-    # on the fix.
+    # The same hole on the commits connection: an autofix workflow pushes
+    # after a human commit as readily as a CI bot comments after a human one.
     issue = make_issue(
         1,
         created_days_ago=40,

@@ -518,89 +518,74 @@ what it measures.
 ## D17 — Issue staleness anchors on the last human move, as PR staleness does (D11)
 
 **Decision:** An issue's `Age` column, its stale glyph and its active-first
-ordering all read one figure: days since its last **human move**. For an
-issue, a move is its opening post, a comment on it, or activity on a linked PR
-— that PR's last commit, its recent reviews and comments, or its **merge**.
-Every linked PR counts, whatever its state. Bot actors never count, and neither
-do relabelling, reassigning or edits. An issue with nothing human visible
-(bot-opened, only bots commenting) falls back to `updatedAt`, as a bot-only PR
-does under D11. The Issues search and the sprint board query read the issue's
-own activity through one shared `ActivityFields` fragment, and both then take
-the **same second fetch** for their linked PRs' activity, so every issue view
-gives the same answer.
+ordering all read one figure: days since its last **human move** — its opening
+post, a comment on it, or activity on a linked PR (that PR's commits, reviews,
+comments or **merge**). Every linked PR counts, whatever its state. Bot actors
+never count, and neither do relabelling, reassigning or edits. An issue with
+nothing human visible falls back to `updatedAt`, as a bot-only PR does under
+D11. The Issues search and the sprint board query share one `ActivityFields`
+fragment and one second fetch, so every issue view answers the same.
 
-**Why:** D11 moved PR staleness off `updatedAt` because it "bumps on label
-churn and is directionless", and none of that reasoning depended on the item
-being a PR. Left alone, `stale` meant two different things in one tool: a bot
-relabelling a 40-day-old, undiscussed issue made it read active, while the
-same bump on a PR changed nothing. On a live owner view of 80 open issues when
-this was written, 26 read younger under `updatedAt` than under their last
-human move, by up to 79 days.
+**Why:** none of D11's reasoning for moving PR staleness off `updatedAt` — it
+bumps on label churn and is directionless — depended on the item being a PR.
+Left alone, `stale` meant two things in one tool: a bot relabelling a
+40-day-old, undiscussed issue made it read active, while the same bump on a PR
+changed nothing. On a live owner view of 80 open issues, 26 read younger under
+`updatedAt` than under their last human move, by up to 79 days.
 
 **The issue-shaped parts:** issues have no commits or reviews of their own, so
-the PR definition does not transfer whole. Three choices fill the gap:
+D11's definition does not transfer whole.
 
 - **The opening post counts.** Without it, an undiscussed issue with no linked
   PR has no human move at all and falls back to `updatedAt` — the very
-  bot-relabel case this decision exists to fix. GitHub presents the issue body
-  as the first entry in its conversation, much as a PR always has a first
-  commit under D11.
+  bot-relabel case this decision exists to fix.
 - **Linked-PR activity counts, merge included.** An issue whose fix someone
-  pushed to today is not stale, even with no word on the issue itself; nor is
-  one whose fix landed last week. Merging is the most decisive move there is on
-  the issue a PR closes, and `mergedAt`/`mergedBy` are scalars, so counting it
-  is free. Rejected: comment-only (cheaper, but calls actively-fixed issues
-  stale), and human timeline events such as assignment, reopening and labels
-  (D11 already rejected `timelineItems` as heavy for marginal coverage, and
-  label churn is the noise being removed).
-- **Five of each activity source, not one — on the issue *and* on each linked
-  PR.** With `last: 1`, one bot event (a stale-bot nudge, a CI report, a
-  coverage bot, an autofix push) is the entire window, contributes nothing, and
-  leaves the issue reading as old as its opening post. On a linked PR that is
-  not a corner case but the norm, and it inverts the signal: a bot answering a
-  human made an issue jump from `1d` to `40d` and stale, so *activity* read as
-  staleness. Commits were the last to get the wider window, held back on the
-  reasoning that a push's own date is the signal and that bots interleave
-  comments but not commits — wrong on the second half, since pre-commit
-  autofixes and release tooling push onto a PR as readily as a CI bot comments
-  on one. Five of each costs what one did: 3 points for a full 100-PR batch.
+  pushed to today is not stale, even with no word on the issue itself, and
+  `mergedAt`/`mergedBy` are scalars, so counting the merge is free. Rejected:
+  comment-only (cheaper, but calls actively-fixed issues stale), and human
+  timeline events such as assignment and reopening (D11 rejected
+  `timelineItems` as heavy for marginal coverage, and label churn is the noise
+  being removed).
+- **Five of each activity source, not one.** With `last: 1` a single bot event
+  is the whole window and contributes nothing, so a bot answering a human makes
+  the issue jump from `1d` to `40d` and stale — *activity* reading as
+  staleness. On a linked PR that is the norm: autofix and release tooling push
+  as readily as CI bots comment. For 84 PRs, five events per source cost the
+  same 3 points as one.
 
 **Two fetches, not one — the cost that forced it:** nesting each linked PR's
-three activity connections inside the Issues search multiplied them across 10
-PRs × 100 issues per page and took a page from **3 points to 34**, and the
-whole 31-point surcharge was charged even on a page where not one issue had a
-linked PR — which was true of all 85 open issues measured. So the linked PRs'
-activity moved to a second, batched `nodes(ids:)` request, keyed on the node
-`id` the search already returns: **4 points** for the issue page, **3** for a
-*full* 100-PR batch, and no request at all when nothing is linked. Two round
-trips at ~5 points beat one at 34. It asks only about the PRs linked to issues
-the view will actually render — a sprint board spans repos and iterations, so
-one shared predicate decides what reaches the screen and the fetch cannot pay
-for, or fail on, an item the view was always going to drop. A transient 5xx is
-retried under the same shared policy the search runs on, since one 502 on the
-second request must not fail a view the first would have survived; the batch is
-resent whole rather than shrunk like a search page, there being nothing to make
-cheaper at 3 points. Past that the extra request is not best-effort: if it fails
-the view fails, exactly as it did when the activity was nested, because
-splitting the query must not quietly turn a hard failure into a wrong age.
+three activity connections in the Issues search multiplied them across 10 PRs ×
+100 issues per page and took a page from **3 points to 34** — the whole
+31-point surcharge charged even where not one issue had a linked PR, true of
+all 85 open issues measured. Batched instead into a second `nodes(ids:)`
+request on the node `id` the search already returns: **4 points** per issue
+page, **3** for a *full* 100-PR batch, nothing when nothing is linked. One
+shared predicate limits it to PRs linked to issues the view will render, so a
+board spanning repos cannot make this repo's sprint pay for, or fail on, work
+it was never going to show. A transient 5xx retries under the policy the search
+runs on, the batch resent whole rather than shrunk — nothing to make cheaper at
+3 points. Past that it is not best-effort: if it fails the view fails, because
+splitting one query into two must not quietly turn a hard failure into a wrong
+age.
 
 **Consequence:** `is_bot_actor` and `connection_nodes` move from
 `plate.prs.model` into a new `plate.core.activity` beside `latest_human_event`
-(D8-legitimate: shared infra that both domains need, not a view change). Issue
-`Age` changes meaning from "since last update" to "since last human move", and
-with it the tree's active-first order and the owner view's section order — so
-`schema` goes to **2** under D15, the first bump since the envelope existed.
-Context ancestors are fetched without activity fields, so they now carry no age
-at all (`age_days: null` in `--format json`) rather than an `updatedAt` figure.
-Their `updatedAt` bumps whenever a sub-issue changes, and folded into a
-subtree's minimum it floated every context-headed cluster. No `Last` column is
-added, unlike D11: issues have no whose-move direction to show, and column load
-on narrow terminals is still an open question. **Known caveats, accepted:** an
-issue whose five latest events are all bots, on the issue and on every source
-of every linked PR, reads as old as its last visible human move; `committedDate` survives
-rebases with old dates (as in D11); and `--limit` truncation still selects on
-`updatedAt`, since the search API has no field to sort the human move on, so an
-issue kept fresh only by its linked PR is among the first dropped.
+(D8-legitimate shared infra, not a view change). `Age` changes meaning from
+"since last update" to "since last human move", and with it the tree's
+active-first order and the owner view's section order, so `schema` goes to
+**2** under D15 — the first bump since the envelope existed. Context ancestors are
+fetched without activity fields and carry no age at all (`age_days: null` in
+`--format json`): their `updatedAt` bumps whenever a sub-issue changes, which
+folded into a subtree minimum floated every context-headed cluster. No `Last`
+column, unlike D11: issues have no whose-move direction to show, and column
+load on narrow terminals is still an open question.
+
+**Known caveats, accepted:** an issue whose five latest events are all bots, on
+every source of every linked PR, reads as old as its last visible human move;
+`committedDate` survives rebases with old dates (as in D11); and `--limit`
+truncation still selects on `updatedAt`, the search API having no field to sort
+the human move on, so an issue kept fresh only by its linked PR is among the
+first dropped.
 
 ---
 

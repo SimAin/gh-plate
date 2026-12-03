@@ -1,13 +1,11 @@
 """The human-activity signal, shared by every domain that measures staleness.
 
-Pure payload reading — no subprocess, no I/O. Lives in ``core`` because both
-the PR and issue domains answer the same question ("when did a person last
-move this?") off the same GraphQL shapes, and the boundary test forbids them
+Pure payload reading — no subprocess, no I/O. Lives in ``core`` because the
+PR and issue domains answer the same question ("when did a person last move
+this?") off the same GraphQL shapes, and the boundary test forbids them
 importing each other.
 
-The one rule all of it serves: a bot never counts as a human move. Dependency
-bumps, pre-commit autofixes and stale-bot nudges all bump ``updatedAt``, which
-is why ``updatedAt`` is a poor staleness proxy.
+The one rule all of it serves: a bot never counts as a human move.
 """
 
 from __future__ import annotations
