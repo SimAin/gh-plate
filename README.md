@@ -553,6 +553,7 @@ Architecture, conventions and the module map are in
 
 | File | What it is |
 | --- | --- |
+| [`CONTEXT.md`](./CONTEXT.md) | Domain vocabulary — what a *human move*, a *sprint view* or a *context row* is, and the words to avoid. |
 | [`DECISIONS.md`](./DECISIONS.md) | Decision log with rationale — why the views look the way they do. |
 | [`CONTRIBUTING.md`](./CONTRIBUTING.md) | Set-up, checks, conventions, and the module map. |
 | [`SECURITY.md`](./SECURITY.md) | How to report a vulnerability privately. |
