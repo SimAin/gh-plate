@@ -25,7 +25,7 @@ from .model import normalize_status, sprint_issue_content, strip_emoji
 #
 # Five comments, not one: a bot nudge on top must not bury the human comment
 # beneath it. A linked PR's activity is deliberately not nested here, only its
-# node ``id`` — ``PR_ACTIVITY_QUERY`` fetches it in one batch instead.
+# node ``id`` — ``PR_ACTIVITY_QUERY`` fetches it in batches of up to 100.
 _ACTIVITY_FRAGMENT = """
 fragment ActivityFields on Issue {
   createdAt
@@ -40,7 +40,7 @@ fragment ActivityFields on Issue {
 }
 """
 
-# The second fetch: every linked PR's activity in one batch, keyed by node id.
+# The second fetch: every linked PR's activity, keyed by node id, batched.
 #
 # Nested under the Issues search these three connections took a page from 3
 # points to 34, charged even on the common page where nothing was linked;

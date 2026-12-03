@@ -530,7 +530,8 @@ D11's definition does not transfer whole.
   is the whole window and contributes nothing, so a bot answering a human makes
   the issue jump from `1d` to `40d` and stale — *activity* reading as
   staleness. On a linked PR that is the norm: autofix and release tooling push
-  as readily as CI bots comment. Five costs what one did, 3 points a batch.
+  as readily as CI bots comment. For 84 PRs, five events per source cost the
+  same 3 points as one.
 
 **Two fetches, not one — the cost that forced it:** nesting each linked PR's
 three activity connections in the Issues search multiplied them across 10 PRs ×
