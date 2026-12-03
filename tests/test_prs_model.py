@@ -479,6 +479,26 @@ def test_the_latest_human_commit_wins_over_a_later_node_with_an_older_date() -> 
     assert rows[0].is_stale is False
 
 
+def test_a_tie_on_committed_date_credits_the_later_commit() -> None:
+    # A rebase stamps several commits with one committer date. The one further
+    # along the branch is the move, so bob, who pushed it, must not be told
+    # that someone else moved last.
+    now = datetime(2026, 6, 19, tzinfo=UTC)
+    tied = _iso(now, 2)
+    payload = pr(
+        1,
+        "Rebased onto one committer date",
+        ["alice"],
+        commit_events=[(tied, "alice"), (tied, "bob")],
+    )
+    bob = model.normalize_rows([payload], "bob", now=now)[0]
+    alice = model.normalize_rows([payload], "alice", now=now)[0]
+    assert bob.last_commit_days == 2
+    # Only bob being credited satisfies both: keeping alice flips them.
+    assert bob.last_activity_mine is True
+    assert alice.last_activity_mine is False
+
+
 def test_an_all_bot_window_still_empties_its_channel() -> None:
     # Five bot events are still no human move, so the wider window must
     # leave the updatedAt fallback — and its missing direction — intact.

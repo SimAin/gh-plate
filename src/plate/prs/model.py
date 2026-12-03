@@ -230,6 +230,11 @@ def _latest_human_event(
     ``committedDate`` after a newer one; reading the last non-bot node then
     reports the older commit, credits its author, and can call a PR stale that
     someone pushed to yesterday.
+
+    An exact tie goes to the *later* node, as it does within a timeline day
+    (see :data:`_TIMELINE_RANK`). A rebase stamps several commits with one
+    committer date, and the one further along the branch is the move; keeping
+    the first would credit the wrong author and point the direction at them.
     """
     latest: tuple[datetime, str, str | None] | None = None
     for timestamp, actor in candidates:
@@ -238,7 +243,7 @@ def _latest_human_event(
         moment = parse_timestamp(timestamp)
         if moment is None:
             continue
-        if latest is not None and moment <= latest[0]:
+        if latest is not None and moment < latest[0]:
             continue
         login = actor.get("login") if isinstance(actor, dict) else None
         latest = (
