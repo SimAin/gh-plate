@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.9.0](https://github.com/SimAin/gh-plate/compare/v1.8.0...v1.9.0) (2026-12-04)
+
+
+### Features
+
+* **issues:** read staleness from the last human move, not updatedAt ([#135](https://github.com/SimAin/gh-plate/issues/135)) ([de97f38](https://github.com/SimAin/gh-plate/commit/de97f38eb73531a8eaf37a5bdba7d03e9267cb1f))
+
+
+### Bug Fixes
+
+* **prs:** read each activity source's latest human move, not its last node ([#137](https://github.com/SimAin/gh-plate/issues/137)) ([2e47bbe](https://github.com/SimAin/gh-plate/commit/2e47bbe11bcf869155710c4a248522217b0bab62))
+
+
+### Documentation
+
+* trim the D17 comments and decision entry ([#138](https://github.com/SimAin/gh-plate/issues/138)) ([53dccaa](https://github.com/SimAin/gh-plate/commit/53dccaa89a9fcbfc3a75808e53f30c9f62ad480e))
+
 ## [1.8.0](https://github.com/SimAin/gh-plate/compare/v1.7.1...v1.8.0) (2026-10-13)
 
 
