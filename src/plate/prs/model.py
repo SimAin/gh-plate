@@ -18,6 +18,7 @@ never reaches into :mod:`plate.issues`.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -208,41 +209,73 @@ def age_in_days(pr: dict[str, Any], now: datetime | None) -> int | None:
 
 # --- last-activity channels -----------------------------------------------
 #
-# One trailing (timestamp, login) event per channel. Bot actors are skipped;
-# an event with no actor login counts as activity but claims no direction.
+# The latest *human* (timestamp, login) event per channel, over a window of
+# five nodes. Five, not one: a single bot event on top would empty the channel
+# and send `Last` to an older one, so the PR would read older the day after a
+# person worked on it. An event with no actor login counts as activity but
+# claims no direction; a channel is empty only when every node is a bot.
+#
+# This duplicates `core.activity.latest_human_event` rather than calling it:
+# the PR view needs the actor's login for the whose-move direction, and that
+# returns the timestamp alone.
+
+
+def _latest_human_event(
+    candidates: Iterable[tuple[Any, Any]],
+) -> tuple[str, str | None] | None:
+    """The latest non-bot ``(timestamp, login)`` among ``(timestamp, actor)`` pairs.
+
+    Chosen by parsed timestamp, never by position in the window. A PR's commits
+    arrive in branch order, so a rebase or a cherry-pick can put an older
+    ``committedDate`` after a newer one; reading the last non-bot node then
+    reports the older commit, credits its author, and can call a PR stale that
+    someone pushed to yesterday.
+
+    An exact tie goes to the *later* node, as it does within a timeline day
+    (see :data:`_TIMELINE_RANK`). A rebase stamps several commits with one
+    committer date, and the one further along the branch is the move; keeping
+    the first would credit the wrong author and point the direction at them.
+    """
+    latest: tuple[datetime, str, str | None] | None = None
+    for timestamp, actor in candidates:
+        if is_bot_actor(actor) or not isinstance(timestamp, str) or not timestamp:
+            continue
+        moment = parse_timestamp(timestamp)
+        if moment is None:
+            continue
+        if latest is not None and moment < latest[0]:
+            continue
+        login = actor.get("login") if isinstance(actor, dict) else None
+        latest = (
+            moment,
+            timestamp,
+            login if isinstance(login, str) and login else None,
+        )
+    return (latest[1], latest[2]) if latest is not None else None
 
 
 def _last_commit_event(pr: dict[str, Any]) -> tuple[str, str | None] | None:
-    commits = connection_nodes(pr.get("commits"))
-    commit = commits[0].get("commit") if commits else None
-    if not isinstance(commit, dict):
-        return None
-    date = commit.get("committedDate")
-    if not isinstance(date, str) or not date:
-        return None
-    author = commit.get("author")
-    user = author.get("user") if isinstance(author, dict) else None
-    if is_bot_actor(user):
-        return None
-    login = user.get("login") if isinstance(user, dict) else None
-    return date, login if isinstance(login, str) and login else None
+    def candidates() -> Iterable[tuple[Any, Any]]:
+        for node in connection_nodes(pr.get("commits")):
+            commit = node.get("commit")
+            if not isinstance(commit, dict):
+                continue
+            author = commit.get("author")
+            yield (
+                commit.get("committedDate"),
+                author.get("user") if isinstance(author, dict) else None,
+            )
+
+    return _latest_human_event(candidates())
 
 
 def _last_actor_event(
     pr: dict[str, Any], connection: str, timestamp_field: str
 ) -> tuple[str, str | None] | None:
-    nodes = connection_nodes(pr.get(connection))
-    if not nodes:
-        return None
-    node = nodes[0]
-    date = node.get(timestamp_field)
-    if not isinstance(date, str) or not date:
-        return None
-    author = node.get("author")
-    if is_bot_actor(author):
-        return None
-    login = author.get("login") if isinstance(author, dict) else None
-    return date, login if isinstance(login, str) and login else None
+    return _latest_human_event(
+        (node.get(timestamp_field), node.get("author"))
+        for node in connection_nodes(pr.get(connection))
+    )
 
 
 def last_human_activity(
@@ -357,10 +390,13 @@ def check_state(pr: dict[str, Any]) -> str:
     """Map GitHub's own status-check rollup to none/failure/pending/success.
 
     The rollup state on the head commit is the exact verdict the GitHub UI
-    shows, so no client-side aggregation of individual checks is needed.
+    shows, so no client-side aggregation of individual checks is needed. The
+    head is the *last* node of the commits window, by position and not by date:
+    the branch head is wherever the history ends, even when a rebase left it
+    with an older ``committedDate`` than a commit before it.
     """
     commits = connection_nodes(pr.get("commits"))
-    commit = commits[0].get("commit") if commits else None
+    commit = commits[-1].get("commit") if commits else None
     rollup = commit.get("statusCheckRollup") if isinstance(commit, dict) else None
     state = rollup.get("state") if isinstance(rollup, dict) else None
     if state in ("FAILURE", "ERROR"):

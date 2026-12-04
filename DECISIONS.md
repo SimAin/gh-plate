@@ -277,9 +277,10 @@ stays (it serves statusOrder matching, #7); its retirement is a follow-up.
 **Decision:** The PR views' `Age` column is redefined to **days since
 `createdAt`** (total time in flight — context, always dim), and a new 4-wide
 **`Last`** column shows **days since the last *human* activity**, taken as the
-max across three channels: the head commit's `committedDate` (already fetched
-for the CI rollup), `reviews(last: 1)`, and `comments(last: 1)`. Direction is
-viewer-relative and carried by **weight, not colour**: `Last` renders full
+max across three activity sources: `commits(last: 5)` (whose head node is
+already fetched for the CI rollup), `reviews(last: 5)` and `comments(last: 5)`,
+each contributing its latest non-bot event by timestamp. Direction
+is viewer-relative and carried by **weight, not colour**: `Last` renders full
 weight when the other side moved last (the days are *your* lag — respond on
 your PR, review on a to-review PR) and dim when you moved last. Rose still
 outranks weight for stale, and staleness now anchors on the last human move
@@ -293,12 +294,29 @@ is directionless: `2d` on your PR reads identically whether a reviewer
 requested changes 2 days ago (you owe a response) or you pushed a fix (they
 owe a review). The two questions worth answering are "how long since the last
 move?" and "whose move is next?" — together, the waiting-on signal.
-`reviews(last: 1)` is deliberately not `latestOpinionatedReviews`: a
-comment-only review (an inline-feedback batch) is real activity. Weight over a
-new hue keeps the colour budget rationed to health; a `2d ⇠them` text variant
-was mocked and rejected as +5 columns on a table already flagged as tight.
+`reviews` is deliberately not `latestOpinionatedReviews`: a comment-only
+review (an inline-feedback batch) is real activity. Weight over a new hue keeps
+the colour budget rationed to health; a `2d ⇠them` text variant was mocked and
+rejected as +5 columns on a table already flagged as tight.
 
-**Consequence:** Both queries gain `createdAt` and the two trailing-event
+**Correction — one node per source was the wrong window:** the three sources
+were first fetched `last: 1`, on the reasoning that a source's trailing event
+*is* its signal. It isn't, when a bot lands on top of a human: the bot is
+excluded, the source then contributes nothing at all, and `Last` falls back to
+an *older* source, so the PR reads older the day after a person worked on it —
+activity reading as staleness. Five nodes per source fix it, each contributing
+the latest non-bot event in its window along with that actor's login, which the
+whose-move direction needs. Selected **by timestamp, not by position**: commits
+arrive in branch order, so a rebase or a cherry-pick can leave an older
+`committedDate` after a newer one, and reading the last non-bot node then
+credits the wrong person and calls a PR stale that someone pushed to yesterday.
+The CI rollup is the exception that stays positional — the branch head is
+wherever the history ends, whatever its date — so `check_state` reads the last
+node of the window. A source is empty only when its whole window is bots,
+leaving the bot-only fallback intact. Five cost what one did: 6 points for a
+100-PR page on both queries, 7 with `--timeline`.
+
+**Consequence:** Both queries gain `createdAt` and the two extra activity
 connections (same round trip); `PrRow` gains `last_activity_days` /
 `last_activity_mine` (`None` = no direction claimed: bot-only fallback,
 missing commit author login, or unknown viewer) plus the per-channel lags
@@ -306,8 +324,10 @@ missing commit author login, or unknown viewer) plus the per-channel lags
 though the views render only their max, so a smarter court heuristic (the
 accepted "ping problem": your own nudge comment flips `Last` to dim) needs no
 refetch. **Known caveats, accepted:** `committedDate` survives rebases with
-old dates, and timeline-only events (force-pushes, review requests) are not
-counted — `timelineItems` was rejected as heavier for marginal coverage.
+old dates; timeline-only events (force-pushes, review requests) are not
+counted — `timelineItems` was rejected as heavier for marginal coverage; and a
+PR whose five latest events in a source are all bots reads that source as
+empty, as the equivalent issue does under D17.
 
 ---
 
