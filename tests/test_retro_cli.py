@@ -39,7 +39,7 @@ def closed_item(repo: str = "acme/widget") -> dict[str, Any]:
 
 
 def feed_event(repo: str = "user/toy") -> dict[str, Any]:
-    """A generic feed event — the feed serves commit discovery only now."""
+    """A generic feed event — the feed's one job is commit discovery."""
     return {
         "type": "IssuesEvent",
         "repo": {"name": repo},
@@ -721,7 +721,7 @@ def test_run_warns_when_the_feed_cannot_cover_the_window(monkeypatch, capsys) ->
     assert cli.main(["retro", "--color", "never"]) == 0
     err = capsys.readouterr().err
     assert "commit counts" in err
-    assert "review" not in err  # reviews no longer ride the feed
+    assert "review" not in err  # the feed does not back the reviews row
 
 
 def test_run_warns_when_pushes_could_not_be_expanded(monkeypatch, capsys) -> None:

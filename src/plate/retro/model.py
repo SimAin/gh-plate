@@ -40,9 +40,9 @@ CHANNEL_ORDER = ("reviews", "commits", "opened", "closed")
 
 # How many events must predate the window for a capped feed to count as
 # covering it. The feed is not chronological (two interleaved id sequences),
-# so one stray old event among recent ones made a four-day feed look months
-# deep; requiring two means a single outlier can no longer vouch for the
-# window.
+# so its oldest timestamp is not a reliable floor: a single out-of-order
+# event, months older than the rest, would otherwise vouch for a window the
+# feed does not reach.
 COVERAGE_MIN_OLDER = 2
 
 # Days the review search's ``updated:`` bound is padded by. A review bumps the
@@ -382,9 +382,8 @@ def feed_covers_window(
     A feed shorter than the cap is everything GitHub retains, so it covers
     any window; a capped feed covers the window only when at least
     :data:`COVERAGE_MIN_OLDER` of its events predate the window's oldest day.
-    The oldest event alone will not do: the feed is not chronological, and one
-    stray months-old event among recent ones made a capped four-day feed
-    report itself as covering a fortnight.
+    One event will not do: the feed is not chronological, so a lone
+    out-of-order event can predate a window the feed otherwise falls short of.
     """
     if len(events) < feed_cap:
         return True
@@ -405,9 +404,8 @@ def coverage_note(
 ) -> str | None:
     """The feed undercount warning, or None when the window is covered.
 
-    Only commits still derive from the feed (it is what names the branches to
-    count on); reviews, opened and closed all come from search and are
-    unaffected.
+    Only commits derive from the feed (it is what names the branches to count
+    on); reviews, opened and closed all come from search and are unaffected.
     """
     if feed_covers_window(events, days, now, feed_cap):
         return None

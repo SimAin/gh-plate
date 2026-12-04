@@ -539,12 +539,12 @@ def test_capped_feed_short_of_the_window_warns() -> None:
     note = model.coverage_note(events, 14, NOW, feed_cap=300)
     assert note is not None
     assert "commit counts" in note
-    assert "review" not in note  # reviews come from search now
+    assert "review" not in note  # the feed does not back the reviews row
 
 
 def test_one_stray_old_event_does_not_vouch_for_the_window() -> None:
-    # The feed is not chronological: a single months-old event among recent
-    # ones used to satisfy the check and silence the note.
+    # The feed is not chronological, so a lone out-of-order event must not
+    # be allowed to vouch for the window.
     events = [feed_event(3)] * 299 + [feed_event(90)]
     note = model.coverage_note(events, 14, NOW, feed_cap=300)
     assert note is not None
