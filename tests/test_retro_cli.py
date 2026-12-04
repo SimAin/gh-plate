@@ -38,11 +38,21 @@ def closed_item(repo: str = "acme/widget") -> dict[str, Any]:
     }
 
 
-def review_event(repo: str = "user/toy") -> dict[str, Any]:
+def feed_event(repo: str = "user/toy") -> dict[str, Any]:
+    """A generic feed event — the feed serves commit discovery only now."""
     return {
-        "type": "PullRequestReviewEvent",
+        "type": "IssuesEvent",
         "repo": {"name": repo},
         "created_at": _iso(),
+    }
+
+
+def reviewed_pr(repo: str = "user/toy", number: int = 7) -> dict[str, Any]:
+    """One node of the reviews search: a PR carrying the viewer's reviews."""
+    return {
+        "number": number,
+        "repository": {"nameWithOwner": repo},
+        "reviews": {"nodes": [{"submittedAt": _iso()}]},
     }
 
 
@@ -85,7 +95,7 @@ def _paged_run(responses: list[str]) -> tuple[Any, list[str]]:
 
 
 def test_fetch_events_stops_after_the_first_short_page(monkeypatch) -> None:
-    fake_run, paths = _paged_run([json.dumps([review_event()] * 3)])
+    fake_run, paths = _paged_run([json.dumps([feed_event()] * 3)])
     monkeypatch.setattr(gh, "run_command", fake_run)
     events = github.fetch_events("user")
     assert len(events) == 3
@@ -93,7 +103,7 @@ def test_fetch_events_stops_after_the_first_short_page(monkeypatch) -> None:
 
 
 def test_fetch_events_walks_full_pages_up_to_the_cap(monkeypatch) -> None:
-    full = json.dumps([review_event()] * github.EVENTS_PER_PAGE)
+    full = json.dumps([feed_event()] * github.EVENTS_PER_PAGE)
     fake_run, paths = _paged_run([full, full, full])
     monkeypatch.setattr(gh, "run_command", fake_run)
     events = github.fetch_events("user")
@@ -120,6 +130,64 @@ def test_fetch_closed_builds_the_search_and_reports_totals(monkeypatch) -> None:
     assert paths[0].startswith(
         "search/issues?q=author:user+is:pr+is:closed+closed:>=2026-06-06"
     )
+
+
+def _graphql_run(payload: dict[str, Any]) -> tuple[Any, list[list[str]]]:
+    """Stub ``gh`` for a GraphQL call, recording the whole argument list —
+    the search engine passes the document and query as ``-f`` pairs, so the
+    REST helper's "last argument is the path" shortcut does not apply."""
+    sent: list[list[str]] = []
+
+    def fake_run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        sent.append(args)
+        return subprocess.CompletedProcess(
+            args, 0, stdout=json.dumps(payload), stderr=""
+        )
+
+    return fake_run, sent
+
+
+def _reviews_payload(
+    nodes: list[dict[str, Any]], total: int | None = None
+) -> dict[str, Any]:
+    return {
+        "data": {
+            "search": {
+                "issueCount": total if total is not None else len(nodes),
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": nodes,
+            }
+        }
+    }
+
+
+def test_fetch_reviews_searches_by_reviewer_and_reports_totals(monkeypatch) -> None:
+    fake_run, sent = _graphql_run(_reviews_payload([reviewed_pr()], total=3))
+    monkeypatch.setattr(gh, "run_command", fake_run)
+    nodes, total = github.fetch_reviews("user", "2026-06-05")
+    assert (len(nodes), total) == (1, 3)
+    query_arg = next(a for a in sent[0] if a.startswith("q="))
+    assert query_arg == "q=reviewed-by:user is:pr updated:>=2026-06-05"
+
+
+def test_fetch_reviews_reads_only_the_viewers_own_reviews(monkeypatch) -> None:
+    # The author filter is what keeps someone else's review — dismissed by
+    # you, and so landing in your feed — from counting as a review you gave.
+    fake_run, sent = _graphql_run(_reviews_payload([]))
+    monkeypatch.setattr(gh, "run_command", fake_run)
+    github.fetch_reviews("user", "2026-06-05")
+    document = next(a for a in sent[0] if a.startswith("query="))
+    assert f'reviews(author: "user", last: {github.REVIEWS_PER_PR})' in document
+    assert "submittedAt" in document  # the record's own timestamp, not the event's
+    assert "states:" not in document  # dismissed reviews still count
+
+
+def test_fetch_reviews_quotes_the_login_as_a_string_literal(monkeypatch) -> None:
+    fake_run, sent = _graphql_run(_reviews_payload([]))
+    monkeypatch.setattr(gh, "run_command", fake_run)
+    github.fetch_reviews('we"ird', "2026-06-05")
+    document = next(a for a in sent[0] if a.startswith("query="))
+    assert r'reviews(author: "we\"ird"' in document
 
 
 def test_search_pagination_stops_on_a_short_page(monkeypatch) -> None:
@@ -320,7 +388,7 @@ def _flaky_run(failures: int, body: str, stderr: str = "gh: HTTP 502") -> Any:
 
 
 def test_fetch_retries_a_transient_failure(monkeypatch) -> None:
-    fake_run = _flaky_run(1, json.dumps([review_event()]))
+    fake_run = _flaky_run(1, json.dumps([feed_event()]))
     monkeypatch.setattr(gh, "run_command", fake_run)
     monkeypatch.setattr(gh.time, "sleep", lambda seconds: None)
 
@@ -365,7 +433,7 @@ class _TtyStderr(io.StringIO):
 def test_fetch_paints_progress_on_a_tty(monkeypatch) -> None:
     stderr = _TtyStderr()
     monkeypatch.setattr(sys, "stderr", stderr)
-    fake_run, _ = _paged_run([json.dumps([review_event()])])
+    fake_run, _ = _paged_run([json.dumps([feed_event()])])
     monkeypatch.setattr(gh, "run_command", fake_run)
 
     github.fetch_events("user")
@@ -376,7 +444,7 @@ def test_fetch_paints_progress_on_a_tty(monkeypatch) -> None:
 def test_fetch_paints_retry_progress_on_a_tty(monkeypatch) -> None:
     stderr = _TtyStderr()
     monkeypatch.setattr(sys, "stderr", stderr)
-    fake_run = _flaky_run(1, json.dumps([review_event()]))
+    fake_run = _flaky_run(1, json.dumps([feed_event()]))
     monkeypatch.setattr(gh, "run_command", fake_run)
     monkeypatch.setattr(gh.time, "sleep", lambda seconds: None)
 
@@ -425,7 +493,7 @@ def test_fetch_is_silent_when_stderr_is_not_a_tty(monkeypatch) -> None:
     monkeypatch.setattr(sys, "stderr", stderr)
     fake_run, _ = _paged_run(
         [
-            json.dumps([review_event()]),
+            json.dumps([feed_event()]),
             json.dumps({"total_count": 1, "items": [pr_item()]}),
             compare_payload(),
         ]
@@ -442,11 +510,11 @@ def test_fetch_is_silent_when_stderr_is_not_a_tty(monkeypatch) -> None:
 def test_run_clears_the_progress_line_before_rendering(monkeypatch) -> None:
     stderr = _TtyStderr()
     monkeypatch.setattr(sys, "stderr", stderr)
-    _stub(monkeypatch, events=[review_event()])
+    _stub(monkeypatch, events=[feed_event()])
 
     def painting_events(login: str) -> list[dict[str, Any]]:
         gh.progress("Searching PRs opened…")
-        return [review_event()]
+        return [feed_event()]
 
     monkeypatch.setattr(github, "fetch_events", painting_events)
 
@@ -499,12 +567,19 @@ def _stub(
     listings: list[list[dict[str, Any]] | None] | None = None,
     prs: tuple[list[dict[str, Any]], int] = ([], 0),
     closed_prs: tuple[list[dict[str, Any]], int] = ([], 0),
+    reviews: tuple[list[dict[str, Any]], int] = ([], 0),
     login: str | None = "user",
 ) -> dict[str, Any]:
     calls: dict[str, Any] = {}
     monkeypatch.setattr(gh, "current_login", lambda: login)
     monkeypatch.setattr(github, "fetch_events", lambda lg: events or [])
     monkeypatch.setattr(github, "fetch_closed", lambda lg, since: closed_prs)
+
+    def fake_reviews(fetch_login: str, since: str) -> tuple[list[dict[str, Any]], int]:
+        calls["reviews_since"] = since
+        return reviews
+
+    monkeypatch.setattr(github, "fetch_reviews", fake_reviews)
 
     def fake_compares(
         ranges: list[tuple[str, str, str] | None],
@@ -533,8 +608,9 @@ def _stub(
 def test_run_renders_one_panel_per_owner(monkeypatch, capsys) -> None:
     calls = _stub(
         monkeypatch,
-        events=[push_event("acme/widget"), review_event("user/toy")],
+        events=[push_event("acme/widget")],
         compares=[json.loads(compare_payload())],
+        reviews=([reviewed_pr("user/toy")], 1),
     )
     assert cli.main(["retro", "--color", "never"]) == 0
     out = capsys.readouterr().out
@@ -578,9 +654,20 @@ def test_retro_does_not_read_config(monkeypatch, capsys) -> None:
 
 
 def test_run_days_reaches_the_window(monkeypatch, capsys) -> None:
-    _stub(monkeypatch, events=[review_event()])
+    _stub(monkeypatch, reviews=([reviewed_pr()], 1))
     assert cli.main(["retro", "--days", "7", "--color", "never"]) == 0
     assert "· last 7 days " in capsys.readouterr().out
+
+
+def test_run_pads_the_review_search_behind_the_window(monkeypatch, capsys) -> None:
+    # A review's updatedAt bump can trail its submission by seconds, so the
+    # discovery bound reaches a day further back than the other searches; the
+    # window itself is applied to each review's own submittedAt.
+    calls = _stub(monkeypatch, reviews=([reviewed_pr()], 1))
+    assert cli.main(["retro", "--color", "never"]) == 0
+    window_start = datetime.fromisoformat(calls["since"])
+    padded = datetime.fromisoformat(calls["reviews_since"])
+    assert (window_start - padded) == timedelta(days=1)
 
 
 def test_run_empty_message(monkeypatch, capsys) -> None:
@@ -590,7 +677,7 @@ def test_run_empty_message(monkeypatch, capsys) -> None:
 
 
 def test_run_markdown(monkeypatch, capsys) -> None:
-    _stub(monkeypatch, events=[review_event("acme/widget")])
+    _stub(monkeypatch, reviews=([reviewed_pr("acme/widget")], 1))
     assert cli.main(["retro", "--format", "markdown"]) == 0
     out = capsys.readouterr().out
     assert "## acme" in out
@@ -603,7 +690,7 @@ def test_run_never_touches_repo_resolution(monkeypatch, capsys) -> None:
         raise AssertionError("retro must not resolve a repo")
 
     monkeypatch.setattr(gh, "current_repo", boom)
-    _stub(monkeypatch, events=[review_event()])
+    _stub(monkeypatch, reviews=([reviewed_pr()], 1))
     assert cli.main(["retro", "--color", "never"]) == 0
 
 
@@ -626,10 +713,15 @@ def test_run_warns_when_closed_search_was_truncated(monkeypatch, capsys) -> None
 
 
 def test_run_warns_when_the_feed_cannot_cover_the_window(monkeypatch, capsys) -> None:
-    _stub(monkeypatch, events=[review_event()] * github.EVENTS_FEED_CAP)
+    _stub(
+        monkeypatch,
+        events=[feed_event()] * github.EVENTS_FEED_CAP,
+        reviews=([reviewed_pr()], 1),
+    )
     assert cli.main(["retro", "--color", "never"]) == 0
     err = capsys.readouterr().err
-    assert "review and commit counts" in err
+    assert "commit counts" in err
+    assert "review" not in err  # reviews no longer ride the feed
 
 
 def test_run_warns_when_pushes_could_not_be_expanded(monkeypatch, capsys) -> None:
@@ -667,14 +759,15 @@ def test_fetch_failure_surfaces_as_clean_exit(monkeypatch, capsys) -> None:
 def test_run_json_wraps_sections_and_notes_in_the_envelope(monkeypatch, capsys) -> None:
     _stub(
         monkeypatch,
-        events=[push_event()] + [review_event()] * github.EVENTS_FEED_CAP,
+        events=[push_event()] + [feed_event()] * github.EVENTS_FEED_CAP,
         compares=[None],  # falls back: an unexpanded-push note
         prs=([pr_item()], 1500),  # a truncation note
+        reviews=([reviewed_pr("user/toy")], 1),
     )
     assert cli.main(["retro", "--format", "json"]) == 0
     out, err = capsys.readouterr()
     payload = json.loads(out)
-    assert payload["schema"] == 2
+    assert payload["schema"] == 3
     assert (payload["command"], payload["view"]) == ("retro", "retro")
     assert payload["login"] == "user"
     assert payload["repo"] is None and payload["stale_days"] is None

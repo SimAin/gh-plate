@@ -1,5 +1,5 @@
-"""Domain model: raw events, search items, and compare payloads -> per-owner,
-per-channel day buckets.
+"""Domain model: raw events, search items, review records, and compare
+payloads -> per-owner, per-channel day buckets.
 
 Pure functions only — no subprocess, no I/O, no printing, no rendering.
 Activity is attributed to the repository owner it happened under, so a work
@@ -13,6 +13,14 @@ which carry no push), the fetch layer compares each chain and lists each
 branch's recent commits, and :func:`collect_commits` unions both (deduped by
 sha) with their real committer dates — so branch work counts the day it
 happened, not the day it merged, and a push the feed dropped still counts.
+
+Reviews take the same shape — discover, then count from the record — but need
+no feed: the search names the pull requests and each one's own ``reviews``
+nodes carry the submissions. :func:`review_marks` turns those into **one mark
+per pull request per UTC day**, because what the reviews row answers is "am I
+keeping up with my share of the queue", and what moves a queue is pull
+requests attended to, not submissions (GitHub records one review per inline
+comment, so a single thorough pass would otherwise read as a dozen).
 """
 
 from __future__ import annotations
@@ -21,6 +29,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from typing import Any
 
+from plate.core.activity import connection_nodes
 from plate.core.text import format_timestamp, parse_timestamp
 
 DEFAULT_DAYS = 14
@@ -28,6 +37,19 @@ MIN_DAYS = 7
 MAX_DAYS = 30
 
 CHANNEL_ORDER = ("reviews", "commits", "opened", "closed")
+
+# How many events must predate the window for a capped feed to count as
+# covering it. The feed is not chronological (two interleaved id sequences),
+# so one stray old event among recent ones made a four-day feed look months
+# deep; requiring two means a single outlier can no longer vouch for the
+# window.
+COVERAGE_MIN_OLDER = 2
+
+# Days the review search's ``updated:`` bound is padded by. A review bumps the
+# PR's ``updatedAt``, but the bump can trail the submission by seconds, which
+# would drop a review submitted just after midnight on the window's first day.
+# The search is discovery only, so over-reaching costs nothing.
+REVIEW_SEARCH_PAD_DAYS = 1
 
 
 @dataclass(frozen=True)
@@ -102,6 +124,13 @@ def window_start(days: int, now: datetime) -> datetime:
 def api_timestamp(moment: datetime) -> str:
     """``moment`` for a GitHub query string (see :func:`format_timestamp`)."""
     return format_timestamp(moment)
+
+
+def review_search_since(start: datetime) -> str:
+    """The ``updated:>=`` date for the review search — the window's start
+    padded back by :data:`REVIEW_SEARCH_PAD_DAYS` (see its note)."""
+    padded = start.astimezone(UTC).date() - timedelta(days=REVIEW_SEARCH_PAD_DAYS)
+    return padded.isoformat()
 
 
 def _owner_of(full_name: Any) -> str | None:
@@ -241,13 +270,50 @@ def _pr_ref(item: dict[str, Any], stamp_field: str) -> tuple[str, Any] | None:
     return (owner, item.get(stamp_field)) if owner else None
 
 
-def _review_ref(event: dict[str, Any]) -> tuple[str, Any] | None:
-    """``(owner, timestamp)`` for one feed event, reviews only."""
-    if event.get("type") != "PullRequestReviewEvent":
+def _reviewed_pr(node: dict[str, Any]) -> tuple[str, str, int] | None:
+    """``(repo, owner, number)`` for one search node, or None when it is not a
+    pull request this can attribute (an issue node, a repo gone from view)."""
+    repo_block = node.get("repository")
+    repo = repo_block.get("nameWithOwner") if isinstance(repo_block, dict) else None
+    number = node.get("number")
+    if not isinstance(repo, str) or not isinstance(number, int):
         return None
-    repo = event.get("repo")
-    owner = _owner_of(repo.get("name") if isinstance(repo, dict) else None)
-    return (owner, event.get("created_at")) if owner else None
+    owner = _owner_of(repo)
+    return None if owner is None else (repo, owner, number)
+
+
+def review_marks(
+    nodes: list[dict[str, Any]], days: int, now: datetime
+) -> list[tuple[str, Any]]:
+    """``(owner, timestamp)`` refs for the reviews channel — one per pull
+    request per UTC day, from each node's own review records.
+
+    Submissions outside the window are dropped here rather than by the search,
+    whose ``updated`` bound is deliberately loose (see
+    :func:`review_search_since`). Several submissions to one pull request on
+    one day collapse to a single mark; the same pull request on two days
+    counts twice. Every review in a node is the viewer's own — the fetch
+    filters on author server-side — so nothing here re-checks that.
+    """
+    start = window_start(days, now)
+    marks: list[tuple[str, Any]] = []
+    seen: set[tuple[str, int, str]] = set()
+    for node in nodes:
+        identity = _reviewed_pr(node)
+        if identity is None:
+            continue
+        repo, owner, number = identity
+        for review in connection_nodes(node.get("reviews")):
+            submitted = review.get("submittedAt")
+            moment = parse_timestamp(submitted)
+            if moment is None or moment < start:
+                continue
+            key = (repo, number, moment.astimezone(UTC).date().isoformat())
+            if key in seen:
+                continue
+            seen.add(key)
+            marks.append((owner, submitted))
+    return marks
 
 
 def _channel(label: str, ages: list[int], days: int) -> RetroChannel:
@@ -262,10 +328,10 @@ def _channel(label: str, ages: list[int], days: int) -> RetroChannel:
 
 
 def build_sections(
+    review_refs: list[tuple[str, Any]],
     commit_refs: list[tuple[str, Any]],
     opened_items: list[dict[str, Any]],
     closed_items: list[dict[str, Any]],
-    events: list[dict[str, Any]],
     days: int,
     now: datetime,
 ) -> list[RetroSection]:
@@ -287,14 +353,14 @@ def build_sections(
         owner_ages = ages.setdefault(owner, {label: [] for label in CHANNEL_ORDER})
         owner_ages[channel].append((today - timestamp.astimezone(UTC).date()).days)
 
+    for ref in review_refs:
+        add("reviews", ref)
     for ref in commit_refs:
         add("commits", ref)
     for item in opened_items:
         add("opened", _pr_ref(item, "created_at"))
     for item in closed_items:
         add("closed", _pr_ref(item, "closed_at"))
-    for event in events:
-        add("reviews", _review_ref(event))
 
     sections = []
     for owner, owner_ages in ages.items():
@@ -314,8 +380,11 @@ def feed_covers_window(
     """Whether the events feed reaches back to the window's start.
 
     A feed shorter than the cap is everything GitHub retains, so it covers
-    any window; a capped feed covers the window only if its oldest event
-    predates the window's oldest day.
+    any window; a capped feed covers the window only when at least
+    :data:`COVERAGE_MIN_OLDER` of its events predate the window's oldest day.
+    The oldest event alone will not do: the feed is not chronological, and one
+    stray months-old event among recent ones made a capped four-day feed
+    report itself as covering a fortnight.
     """
     if len(events) < feed_cap:
         return True
@@ -326,7 +395,9 @@ def feed_covers_window(
     ]
     if not timestamps:
         return True
-    return min(timestamps) <= window_start(days, now)
+    start = window_start(days, now)
+    older = sum(1 for moment in timestamps if moment <= start)
+    return older >= COVERAGE_MIN_OLDER
 
 
 def coverage_note(
@@ -334,15 +405,49 @@ def coverage_note(
 ) -> str | None:
     """The feed undercount warning, or None when the window is covered.
 
-    Reviews and commits both derive from the feed, so both undercount when
-    it can't reach the window's start; opened PRs come from search and are
+    Only commits still derive from the feed (it is what names the branches to
+    count on); reviews, opened and closed all come from search and are
     unaffected.
     """
     if feed_covers_window(events, days, now, feed_cap):
         return None
     return (
-        f"Note: GitHub keeps only your {feed_cap} most recent events; review "
-        "and commit counts for early days of this window may be undercounted."
+        f"Note: GitHub keeps only your {feed_cap} most recent events; commit "
+        "counts for early days of this window may be undercounted."
+    )
+
+
+def review_cap_note(
+    nodes: list[dict[str, Any]], days: int, now: datetime, per_pr: int
+) -> str | None:
+    """The per-PR review-cap warning, or None when nothing was clipped.
+
+    The search reads at most ``per_pr`` of the newest reviews per pull request
+    and cannot page the nested connection. That only costs a day's mark when a
+    pull request filled the cap *and* every review read still falls inside the
+    window — earlier submissions, on days that would have counted, are then
+    the ones left behind.
+    """
+    start = window_start(days, now)
+    clipped = 0
+    for node in nodes:
+        reviews = connection_nodes(node.get("reviews"))
+        if len(reviews) < per_pr:
+            continue
+        moments = [
+            parsed
+            for review in reviews
+            if (parsed := parse_timestamp(review.get("submittedAt"))) is not None
+        ]
+        if moments and min(moments) >= start:
+            clipped += 1
+    if not clipped:
+        return None
+    plural = "s" if clipped != 1 else ""
+    return (
+        f"Note: only the {per_pr} most recent reviews are read per pull "
+        f"request; {clipped} pull request{plural} may have earlier review "
+        "days in this window that went uncounted."
     )
 
 

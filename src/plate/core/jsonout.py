@@ -17,7 +17,7 @@ from typing import Any
 
 from plate.core.text import format_timestamp
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def plain(value: Any) -> Any:
