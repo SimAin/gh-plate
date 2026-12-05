@@ -29,9 +29,9 @@ _Avoid_: report, digest, stats
 The retro's lookback period, counted in days back from now.
 
 **Channel**:
-One stream of your activity that a retro counts over its window: reviews
-given, commits, PRs opened, PRs closed. Activity read off a single PR comes
-from *activity sources*, not channels.
+One stream of your activity that a retro counts over its window: pull
+requests reviewed, commits, PRs opened, PRs closed. Activity read off a
+single PR comes from *activity sources*, not channels.
 _Avoid_: stream, feed, category
 
 ## Structure on screen

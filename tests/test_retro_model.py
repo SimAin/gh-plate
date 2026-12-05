@@ -33,9 +33,36 @@ def closed(days_ago: int, repo: str = "acme/widget") -> dict[str, Any]:
     }
 
 
-def review(days_ago: int, repo: str = "acme/widget") -> dict[str, Any]:
+def review_ref(days_ago: int, owner: str = "acme") -> tuple[str, str]:
+    """One reviews-channel mark, as :func:`model.review_marks` returns them."""
+    return (owner, _iso(days_ago))
+
+
+def reviewed_pr(
+    days_ago: list[int],
+    repo: str = "acme/widget",
+    number: int = 7,
+    clipped: bool = False,
+) -> dict[str, Any]:
+    """One search node: a pull request with the viewer's reviews on it.
+
+    ``clipped`` sets the reviews connection's ``hasPreviousPage`` — reviews by
+    this author that ``last:`` could not reach.
+    """
     return {
-        "type": "PullRequestReviewEvent",
+        "number": number,
+        "repository": {"nameWithOwner": repo},
+        "reviews": {
+            "pageInfo": {"hasPreviousPage": clipped},
+            "nodes": [{"submittedAt": _iso(day)} for day in days_ago],
+        },
+    }
+
+
+def feed_event(days_ago: int, repo: str = "acme/widget") -> dict[str, Any]:
+    """A plain feed event — the feed serves commit discovery only."""
+    return {
+        "type": "PushEvent",
         "repo": {"name": repo},
         "created_at": _iso(days_ago),
     }
@@ -87,11 +114,11 @@ def sections(
     commits: list[tuple[str, str]] | None = None,
     prs: list[dict[str, Any]] | None = None,
     closed_prs: list[dict[str, Any]] | None = None,
-    events: list[dict[str, Any]] | None = None,
+    reviews: list[tuple[str, str]] | None = None,
     days: int = 14,
 ) -> list[model.RetroSection]:
     return model.build_sections(
-        commits or [], prs or [], closed_prs or [], events or [], days, NOW
+        reviews or [], commits or [], prs or [], closed_prs or [], days, NOW
     )
 
 
@@ -99,10 +126,10 @@ def one_owner(
     commits: list[tuple[str, str]] | None = None,
     prs: list[dict[str, Any]] | None = None,
     closed_prs: list[dict[str, Any]] | None = None,
-    events: list[dict[str, Any]] | None = None,
+    reviews: list[tuple[str, str]] | None = None,
     days: int = 14,
 ) -> dict[str, model.RetroChannel]:
-    built = sections(commits, prs, closed_prs, events, days)
+    built = sections(commits, prs, closed_prs, reviews, days)
     assert len(built) == 1
     return {channel.label: channel for channel in built[0].channels}
 
@@ -136,7 +163,7 @@ def test_push_groups_drop_out_of_window_and_malformed_pushes() -> None:
         push(14),  # outside a 14-day window
         {"type": "PushEvent", "repo": {"name": "acme/widget"}, "payload": {}},
         {"type": "PushEvent", "created_at": _iso(1), "payload": None},
-        review(1),
+        {"type": "IssuesEvent", "repo": {"name": "acme/widget"}, "created_at": _iso(1)},
     ]
     assert model.push_groups(events, 14, NOW) == []
 
@@ -319,7 +346,7 @@ def test_activity_splits_by_repository_owner() -> None:
     built = sections(
         commits=[commit_ref(1, "acme"), commit_ref(2, "user")],
         prs=[opened(1, "acme/widget")],
-        events=[review(0, "acme/gadget")],
+        reviews=[review_ref(0, "acme")],
     )
     assert [section.owner for section in built] == ["acme", "user"]
     acme = {c.label: c for c in built[0].channels}
@@ -334,26 +361,19 @@ def test_activity_splits_by_repository_owner() -> None:
 def test_sections_order_most_active_first_then_name() -> None:
     built = sections(
         commits=[commit_ref(1, "small")] + [commit_ref(1, "busy")] * 3,
-        events=[review(1, "also-small/z")],
+        reviews=[review_ref(1, "also-small")],
     )
     assert [section.owner for section in built] == ["busy", "also-small", "small"]
 
 
-def test_events_bucket_by_day_oldest_first() -> None:
-    reviews = one_owner(events=[review(0), review(2), review(2)])["reviews"]
+def test_reviews_bucket_by_day_oldest_first() -> None:
+    reviews = one_owner(reviews=[review_ref(0), review_ref(2), review_ref(2)])[
+        "reviews"
+    ]
     assert len(reviews.counts) == 14
     assert reviews.counts[-1] == 1  # today is the last entry
     assert reviews.counts[-3] == 2
     assert reviews.total == 3
-
-
-def test_only_review_events_count() -> None:
-    events: list[dict[str, Any]] = [
-        review(1),
-        push(1),
-        {"type": "IssuesEvent", "repo": {"name": "acme/widget"}, "created_at": _iso(1)},
-    ]
-    assert one_owner(events=events)["reviews"].total == 1
 
 
 def test_activity_outside_the_window_is_dropped() -> None:
@@ -364,7 +384,9 @@ def test_activity_outside_the_window_is_dropped() -> None:
 
 
 def test_last_days_edges() -> None:
-    labelled = one_owner(events=[review(0)], commits=[commit_ref(5), commit_ref(9)])
+    labelled = one_owner(
+        reviews=[review_ref(0)], commits=[commit_ref(5), commit_ref(9)]
+    )
     assert labelled["reviews"].last_days == 0
     assert labelled["commits"].last_days == 5
     assert labelled["opened"].last_days is None
@@ -375,7 +397,7 @@ def test_totals_equal_the_sum_of_the_cells_and_the_section_total() -> None:
         commits=[commit_ref(1), commit_ref(6)],
         prs=[opened(2)],
         closed_prs=[closed(1)],
-        events=[review(0), review(1)],
+        reviews=[review_ref(0), review_ref(1)],
     )
     section = built[0]
     for channel in section.channels:
@@ -434,23 +456,149 @@ def test_window_start_is_midnight_utc_of_the_oldest_day() -> None:
     assert model.window_start(7, NOW).date() == NOW.date() - timedelta(days=6)
 
 
+# --- reviews: records -> marks ---------------------------------------------------
+
+
+def test_review_marks_keep_submissions_inside_the_window() -> None:
+    marks = model.review_marks([reviewed_pr([0, 13])], 14, NOW)
+    assert marks == [("acme", _iso(0)), ("acme", _iso(13))]
+
+
+def test_review_marks_drop_submissions_before_the_window() -> None:
+    # The search bound is padded by a day, so pre-window records do arrive.
+    assert model.review_marks([reviewed_pr([14, 20])], 14, NOW) == []
+
+
+def test_several_submissions_to_one_pr_on_one_day_count_once() -> None:
+    # One pass over a PR submits one review per inline comment.
+    pr = reviewed_pr([1, 1, 1])
+    channel = one_owner(reviews=model.review_marks([pr], 14, NOW))["reviews"]
+    assert channel.total == 1
+    assert channel.counts[-2] == 1
+
+
+def test_the_same_pr_on_two_days_counts_twice() -> None:
+    channel = one_owner(reviews=model.review_marks([reviewed_pr([1, 3])], 14, NOW))[
+        "reviews"
+    ]
+    assert channel.total == 2
+    assert channel.counts[-2] == 1
+    assert channel.counts[-4] == 1
+
+
+def test_two_prs_reviewed_the_same_day_count_separately() -> None:
+    pair = [reviewed_pr([1], number=1), reviewed_pr([1], number=2)]
+    channel = one_owner(reviews=model.review_marks(pair, 14, NOW))["reviews"]
+    assert channel.total == 2
+    assert channel.counts[-2] == 2
+
+
+def test_marks_attribute_to_the_repository_owner() -> None:
+    nodes = [
+        reviewed_pr([1], repo="acme/widget", number=1),
+        reviewed_pr([1], repo="user/toy", number=2),
+    ]
+    assert model.review_marks(nodes, 14, NOW) == [("acme", _iso(1)), ("user", _iso(1))]
+
+
+def test_the_same_number_in_two_repos_is_two_pull_requests() -> None:
+    nodes = [
+        reviewed_pr([1], repo="acme/widget", number=7),
+        reviewed_pr([1], repo="acme/gadget", number=7),
+    ]
+    assert len(model.review_marks(nodes, 14, NOW)) == 2
+
+
+def test_malformed_review_nodes_are_ignored() -> None:
+    nodes: list[dict[str, Any]] = [
+        {"number": 1},  # no repository
+        {"repository": {"nameWithOwner": "acme/widget"}},  # no number
+        {"number": 2, "repository": {"nameWithOwner": "junk"}},  # no owner part
+        {"number": 3, "repository": {"nameWithOwner": "acme/widget"}},  # no reviews
+        {
+            "number": 4,
+            "repository": {"nameWithOwner": "acme/widget"},
+            "reviews": {"nodes": [{"submittedAt": None}, {}]},
+        },
+        reviewed_pr([1], number=5),
+    ]
+    assert model.review_marks(nodes, 14, NOW) == [("acme", _iso(1))]
+
+
+def test_review_search_since_pads_the_window_start_by_a_day() -> None:
+    start = model.window_start(14, NOW)
+    assert model.review_search_since(start) == "2026-06-05"  # window starts 06-06
+
+
 # --- honesty notes ---------------------------------------------------------------
 
 
 def test_short_feed_always_covers_the_window() -> None:
-    assert model.coverage_note([review(1)], 14, NOW, feed_cap=300) is None
+    assert model.coverage_note([feed_event(1)], 14, NOW, feed_cap=300) is None
 
 
 def test_capped_feed_reaching_past_the_window_is_covered() -> None:
-    events = [review(20)] * 300  # oldest event predates a 14-day window
+    events = [feed_event(20)] * 300  # all of them predate a 14-day window
     assert model.coverage_note(events, 14, NOW, feed_cap=300) is None
 
 
 def test_capped_feed_short_of_the_window_warns() -> None:
-    events = [review(3)] * 300  # 300 events, none older than 3 days
+    events = [feed_event(3)] * 300  # 300 events, none older than 3 days
     note = model.coverage_note(events, 14, NOW, feed_cap=300)
     assert note is not None
-    assert "review and commit counts" in note
+    assert "commit counts" in note
+    assert "review" not in note  # the feed does not back the reviews row
+
+
+def test_one_stray_old_event_does_not_vouch_for_the_window() -> None:
+    # The feed is not chronological, so a lone out-of-order event must not
+    # be allowed to vouch for the window.
+    events = [feed_event(3)] * 299 + [feed_event(90)]
+    note = model.coverage_note(events, 14, NOW, feed_cap=300)
+    assert note is not None
+
+
+def test_two_pre_window_events_do_vouch_for_the_window() -> None:
+    events = [feed_event(3)] * 298 + [feed_event(90)] * 2
+    assert model.coverage_note(events, 14, NOW, feed_cap=300) is None
+
+
+def test_review_cap_note_warns_when_the_clip_hides_in_window_reviews() -> None:
+    crowded = reviewed_pr([1] * 3, clipped=True)  # every review read in-window
+    note = model.review_cap_note([crowded], 14, NOW, per_pr=3)
+    assert note is not None
+    assert "1 pull request may have earlier review days" in note
+
+
+def test_review_cap_note_silent_when_a_pr_holds_exactly_the_cap() -> None:
+    # A full page is not a clip: the connection reached the author's oldest
+    # review, so there is nothing behind it to miss.
+    full = reviewed_pr([1] * 3, clipped=False)
+    assert model.review_cap_note([full], 14, NOW, per_pr=3) is None
+
+
+def test_review_cap_note_silent_below_the_cap() -> None:
+    assert model.review_cap_note([reviewed_pr([1, 2])], 14, NOW, per_pr=3) is None
+
+
+def test_review_cap_note_silent_when_the_oldest_read_predates_the_window() -> None:
+    # Clipped, but the page reaches past the window's start, so no in-window
+    # submission can be hiding behind it.
+    reaching = reviewed_pr([1, 2, 20], clipped=True)
+    assert model.review_cap_note([reaching], 14, NOW, per_pr=3) is None
+
+
+def test_review_cap_note_silent_when_the_connection_omits_page_info() -> None:
+    assert model.review_cap_note([{"reviews": {}}], 14, NOW, per_pr=3) is None
+
+
+def test_review_cap_note_counts_each_clipped_pull_request() -> None:
+    nodes = [
+        reviewed_pr([1] * 2, number=1, clipped=True),
+        reviewed_pr([1] * 2, number=2, clipped=True),
+    ]
+    note = model.review_cap_note(nodes, 14, NOW, per_pr=2)
+    assert note is not None and "2 pull requests" in note
 
 
 def test_truncation_note_only_when_search_clipped() -> None:

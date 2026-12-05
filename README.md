@@ -313,18 +313,26 @@ before the window can close inside it, and `closed` can exceed `opened`.
 That's the glance the pairing exists for: *"opened 6, closed 1 this window —
 something's stuck there."*
 
+`reviews` counts **pull requests attended to, one per PR per day** — not
+review submissions, because GitHub records one review per inline comment, so
+a single thorough pass would otherwise read as a dozen. Reviewing the same PR
+again the next day counts again. Comment-only and dismissed reviews both
+count: the row is about the work you did, not about the PR's gate.
+
 Each channel reads the best source that can see private activity — reviews
-from your own events feed, PRs opened and closed from search, and **commits
-from your push events expanded through the compare API, plus a listing of
-each branch you touched** (the feed carries no push for a branch's creation
-and drops some ordinary pushes), so branch work counts with its real
-magnitude on the day it happened, not the day it merged. It needs no
-checkout and runs from anywhere `gh` is authenticated.
+from a `reviewed-by:` search paired with each PR's own review records, PRs
+opened and closed from search, and **commits from your push events expanded
+through the compare API, plus a listing of each branch you touched** (the feed
+carries no push for a branch's creation and drops some ordinary pushes), so
+branch work counts with its real magnitude on the day it happened, not the
+day it merged. It needs no checkout and runs from anywhere `gh` is
+authenticated.
 
 Honesty notes when a source hits its limits: GitHub keeps only your 300 most
-recent events (review/commit counts for early days may be undercounted), a
-push whose history was rewritten can't be expanded (counted as one commit on
-its push day), and search caps at 1000 results. Each case prints a note
+recent events (commit counts for early days may be undercounted), a push
+whose history was rewritten can't be expanded (counted as one commit on its
+push day), at most 50 reviews are read per pull request, and search caps at
+1000 results. Each case prints a note
 rather than passing gaps off as rest. `--format markdown` prints a compact
 per-owner `channel | total | last` table instead of the grid.
 
@@ -462,7 +470,7 @@ present, null when it doesn't apply to the view:
 
 ```json
 {
-  "schema": 2,
+  "schema": 3,
   "command": "issues",
   "view": "assigned",
   "generated_at": "2026-08-28T10:40:00Z",
@@ -505,9 +513,12 @@ present, null when it doesn't apply to the view:
   and the array length, not stdout for a sentence.
 - Field names match the model's dataclasses and are meant to be stable:
   `schema` is bumped only if an existing key changes meaning or disappears;
-  new keys may appear without a bump. **`schema: 2`** is the current version —
-  issue `age_days` changed from "days since last update" to "days since the
-  last human move", and reads `null` on a `context: true` row.
+  new keys may appear without a bump. **`schema: 3`** is the current version —
+  a retro `reviews` count is the number of pull requests you reviewed on
+  that day, each counted once per UTC day however many reviews you submitted
+  on it, where schema 2 counted review events from the events feed. Schema 2
+  changed issue `age_days` from "days since last update" to "days since the
+  last human move", which reads `null` on a `context: true` row.
 
 ## Special labels (configuration)
 

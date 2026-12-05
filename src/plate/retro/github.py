@@ -4,8 +4,9 @@ Each channel reads the best source that can see private activity — GraphQL's
 contributionsCollection cannot (private work collapses into an opaque
 restrictedContributionsCount even for the authenticated user):
 
-- reviews: the viewer's own events feed — the one source carrying review
-  timestamps;
+- reviews: a PR search (``reviewed-by:LOGIN``) for discovery, with each PR's
+  own ``reviews`` records read in the same GraphQL round trip — the feed's
+  review events are not review records (see :func:`fetch_reviews`);
 - PRs opened: the issue search API (``is:pr``), as the owner views already use;
 - commits: the feed's push events expanded through the compare API, unioned
   with a listing of each touched branch's own recent commits — the feed
@@ -36,6 +37,16 @@ EVENTS_FEED_CAP = EVENTS_PER_PAGE * EVENTS_MAX_PAGES
 
 SEARCH_PER_PAGE = 100
 SEARCH_MAX_PAGES = 10  # any search caps at 1000 results
+
+REVIEWS_LIMIT = SEARCH_PER_PAGE * SEARCH_MAX_PAGES  # the same 1000-result cap
+# Reviews read per pull request. The nested connection can't be paginated
+# from the search, so this is a hard ceiling: one pass over a PR submits one
+# review per inline comment, and 50 covers any plausible window's worth.
+# ``last:`` takes the newest, and the connection's own ``hasPreviousPage``
+# says whether it had to leave earlier ones behind — which is what
+# :func:`plate.retro.model.review_cap_note` warns on, rather than inferring
+# the clip from a full-looking page.
+REVIEWS_PER_PR = 50
 
 COMMITS_PER_PAGE = 100
 COMMITS_MAX_PAGES = 10  # 1000 of your own commits on one branch in 30 days
@@ -129,6 +140,61 @@ def fetch_closed(login: str, since_date: str) -> tuple[list[dict[str, Any]], int
     """PRs by ``login`` closed since ``since_date`` (YYYY-MM-DD) — merged and
     closed-without-merge alike; the channel means "left the plate"."""
     return _search_prs(login, f"is:closed+closed:>={since_date}", "PRs closed")
+
+
+def _reviews_query(login: str) -> str:
+    """The reviews document for :func:`plate.core.gh.search_paginated`.
+
+    ``login`` is interpolated as a ``json.dumps`` string literal (quoted and
+    escaped, so a login can't break out of the query) because the nested
+    ``reviews(author:)`` argument takes a literal, not one of the three
+    variables the shared search engine binds.
+    """
+    login_lit = json.dumps(login)
+    return f"""
+query($q: String!, $pageSize: Int!, $endCursor: String) {{
+  search(query: $q, type: ISSUE, first: $pageSize, after: $endCursor) {{
+    issueCount
+    pageInfo {{ hasNextPage endCursor }}
+    nodes {{
+      ... on PullRequest {{
+        number
+        repository {{ nameWithOwner }}
+        reviews(author: {login_lit}, last: {REVIEWS_PER_PR}) {{
+          pageInfo {{ hasPreviousPage }}
+          nodes {{ submittedAt }}
+        }}
+      }}
+    }}
+  }}
+}}"""
+
+
+def fetch_reviews(login: str, since_date: str) -> tuple[list[dict[str, Any]], int]:
+    """PRs ``login`` reviewed, each carrying that login's own review records.
+
+    Discovery and counting in one round trip, mirroring how the commits
+    channel discovers branches and then counts from the authoritative record:
+    the search names the pull requests, and each node's ``reviews`` nodes are
+    what the day buckets are built from. ``since_date`` (YYYY-MM-DD) bounds
+    the search on ``updated``, which a review bumps — pad it, because the bump
+    can trail the submission by seconds (see
+    :func:`plate.retro.model.review_search_since`); the exact window filter is
+    the model's, on each review's own ``submittedAt``.
+
+    Reviews GitHub no longer counts towards the PR's gate still count here:
+    no ``states`` filter, so a dismissed review is kept — dismissal is about
+    the PR, not about whether the work was done.
+    """
+    return gh.search_paginated(
+        _reviews_query(login),
+        f"reviewed-by:{login} is:pr updated:>={since_date}",
+        REVIEWS_LIMIT,
+        "reviews given",
+        # The retro takes no --repo, --mine or --limit: the window is the
+        # only thing a caller can shrink.
+        "use a shorter --days window",
+    )
 
 
 def _fetch_quietly(path: str) -> Any | None:

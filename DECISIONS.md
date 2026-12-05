@@ -379,8 +379,10 @@ owner** (most active first), so a work org and personal repos read separately.
 It is a **subcommand, not a `prs` flag**: different data, different subject
 (you, not the work), different tense (retrospective), and it needs no
 checkout — repo resolution is never touched. Each channel reads the best
-source that can see private activity: reviews from the REST **events feed**,
-PRs opened from **issue search** (`is:pr author:LOGIN created:>=`), and
+source that can see private activity: reviews from a **PR search paired with
+each PR's own review records** (amended by issue #129 — originally the REST
+events feed), PRs opened from **issue search** (`is:pr author:LOGIN
+created:>=`), and
 commits from the feed's **push events expanded through the compare API** —
 one `base...head` range per (repo, branch) chain, fetched in parallel,
 keeping only commits the viewer authored, deduped by sha, bucketed by their
@@ -428,15 +430,69 @@ section.
 
 **Consequence & accepted limits:** the boundary test covers the new domain
 automatically (it imports only `plate.core`; the compare fan-out uses a
-stdlib thread pool). Reviews and commits inherit the events feed's caps (300
-events / 90 days): when a capped feed can't reach the window's start, a
-stderr note says early days may be undercounted rather than passing them off
-as rest. A branch that can be neither compared (rewritten history) nor
+stdlib thread pool). Commits inherit the events feed's caps (300 events / 90
+days): when a capped feed can't reach the window's start, a stderr note says
+early days may be undercounted rather than passing them off as rest. A branch that can be neither compared (rewritten history) nor
 listed (deleted) falls back to one commit per push on the push's day —
 counted, and reported via its own note.
 Commits with an email not linked to the GitHub account don't match the
 author filter and are dropped; rebase-rewritten shas can count twice across
 branches. Day buckets are UTC.
+
+**Amended (issue #129): reviews leave the feed, and count pull requests
+attended to.** Counting `PullRequestReviewEvent`s out of the feed made the
+feed's memory the channel's memory, and the feed is not a review record. Three
+failures, all measured live: at a busy account's volume 300 events is a few
+days, so reviews before that were simply missing (observed 2 of 11 over a
+fortnight); a `PullRequestReviewEvent` is also emitted when **you dismiss
+someone else's review**, and nothing checked the review's author, so 3 of 26
+events in one feed were other people's work counted as yours; and a dismissal
+is stamped with the dismissal's date, not the review's, so even a review of
+yours landed on the wrong day. Reviews now take the commits channel's shape —
+**discover, then count from the record**: one GraphQL round trip runs
+`search(reviewed-by:LOGIN is:pr updated:>=…)` with each node's own
+`reviews(author: LOGIN, last: 50)` records, and the window is applied to each
+submission's `submittedAt`. The `updated:` bound is **padded a day** back: a
+review does bump the PR's `updatedAt`, but measured over 60 PRs the bump can
+trail the submission by seconds, which would drop a review submitted just
+after midnight on the window's first day. The search is discovery only, so
+over-reaching costs nothing. **No `states` filter — a dismissed review still
+counts**: dismissal is about the PR's gate, not about whether the work was
+done.
+
+**The unit is one mark per pull request per UTC day**, not per submission.
+GitHub records one `COMMENTED` review per inline comment — one observed pass
+submitted three reviews two seconds apart on one PR, and across 100 PRs this
+account averaged 3.6 submissions each — so counting submissions would let a
+thorough pass read as a dozen reviews. The row exists for the gold nudge
+("am I keeping up with my share of the review queue"), and what moves a queue
+is pull requests attended to. The same PR on two days counts twice. The
+alternatives (per submission, verdicts only) were weighed and set aside; this
+is a maintainer call, not a derivation.
+
+**The coverage check was wrong too, and is fixed here.** It compared the
+window's start against the single oldest `created_at` in the feed, and the
+feed is not chronological (two interleaved id sequences) — one stray event
+from July among late-September ones made a four-day feed look three months
+deep, so the note that should have flagged the undercount never fired. A
+capped feed now counts as covering the window only when **at least two**
+events predate it, and the note names commits only.
+
+**Consequence:** one more search per run, with its own 1000-result truncation
+note; the nested `reviews` connection cannot be paged from a search, so 50
+reviews are read per PR. Whether that cap cost anything is the connection's
+own `hasPreviousPage`, not a full-looking page — a PR holding exactly 50
+reviews reports `false` — and the note fires only when a clipped PR's reviews
+all fall inside the window, since unread reviews are older than every read
+one. The notes print on the empty path too: a window that renders nothing
+because the caps clipped everything in it is when the reader most needs
+telling. `--format json` goes to **schema 3**: the reviews channel's
+`counts` and `total` keep their shape but change meaning (submissions → pull
+requests per day), which is what D15 reserves a bump for. **Accepted limit:**
+whether `reviewed-by:` returns a PR whose only review by you was later
+dismissed is unverified — this account has no dismissed reviews to test
+against. If it does not, such a PR goes uncounted; the feed is no longer
+consulted to catch it.
 
 ---
 

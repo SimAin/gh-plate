@@ -24,6 +24,9 @@ from .model import (
     collect_commits,
     coverage_note,
     push_groups,
+    review_cap_note,
+    review_marks,
+    review_search_since,
     truncation_note,
     unexpanded_note,
     window_start,
@@ -84,19 +87,25 @@ def run(args: argparse.Namespace, _cfg: config.Config) -> int:
             [group.listing_target for group in groups], login, api_timestamp(start)
         )
         commit_refs, unexpanded = collect_commits(groups, compares, listings, login)
+        reviewed, reviewed_total = github.fetch_reviews(
+            login, review_search_since(start)
+        )
         opened_items, opened_total = github.fetch_opened(login, since_date)
         closed_items, closed_total = github.fetch_closed(login, since_date)
     finally:
         gh.progress_clear()
+    review_refs = review_marks(reviewed, args.days, now)
     sections = build_sections(
-        commit_refs, opened_items, closed_items, events, args.days, now
+        review_refs, commit_refs, opened_items, closed_items, args.days, now
     )
     notes = [
         note
         for note in (
+            truncation_note("PRs reviewed", len(reviewed), reviewed_total),
             truncation_note("PRs opened", len(opened_items), opened_total),
             truncation_note("PRs closed", len(closed_items), closed_total),
             coverage_note(events, args.days, now, github.EVENTS_FEED_CAP),
+            review_cap_note(reviewed, args.days, now, github.REVIEWS_PER_PR),
             unexpanded_note(unexpanded),
         )
         if note
@@ -112,11 +121,12 @@ def run(args: argparse.Namespace, _cfg: config.Config) -> int:
             data={"days": args.days, "sections": sections},
         )
 
+    # The notes print on every path, empty result included: a window that
+    # renders nothing because the caps clipped everything in it is exactly
+    # when the reader needs to be told the count is partial.
     if not sections:
         print(f"No activity found in the last {args.days} days.")
-        return 0
-
-    if args.format == "markdown":
+    elif args.format == "markdown":
         print(render.markdown_table(sections, args.days))
     else:
         print(render.panel(sections, args.days, now, color_enabled(args.color)))

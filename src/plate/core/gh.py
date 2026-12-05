@@ -206,20 +206,28 @@ def run_gh_with_retry(
 
 
 def search_paginated(
-    query: str, query_str: str, limit: int, error_context: str
+    query: str,
+    query_str: str,
+    limit: int,
+    error_context: str,
+    advice: str = _RATE_LIMIT_ADVICE,
 ) -> tuple[list[dict[str, Any]], int]:
     """:func:`search_paginated_with_viewer` minus the viewer login — for
     callers whose document requests no ``viewer`` root, or that resolve the
     login elsewhere. Same contract otherwise.
     """
     nodes, total, _viewer = search_paginated_with_viewer(
-        query, query_str, limit, error_context
+        query, query_str, limit, error_context, advice
     )
     return nodes, total
 
 
 def search_paginated_with_viewer(
-    query: str, query_str: str, limit: int, error_context: str
+    query: str,
+    query_str: str,
+    limit: int,
+    error_context: str,
+    advice: str = _RATE_LIMIT_ADVICE,
 ) -> tuple[list[dict[str, Any]], int, str | None]:
     """Run a GraphQL ``search`` document against ``query_str``, paginating.
 
@@ -237,6 +245,11 @@ def search_paginated_with_viewer(
 
     ``error_context`` is interpolated into the failure message (a repo or an
     owner name) so each caller's error stays specific to what it was fetching.
+
+    ``advice`` is the way out offered when GitHub rate limits or times the
+    search out, and must name flags the calling view actually has — the
+    default speaks for the owner/repo-scoped views, so a view with a
+    different shape (the retro, bounded by ``--days``) passes its own.
 
     The document may also declare ``viewer { login }`` as a root field (a
     GraphQL document can combine it with ``search``): the authenticated login
@@ -299,14 +312,15 @@ def search_paginated_with_viewer(
                     f"(page size reduced to {page_cap}).\n"
                     "That status is GitHub timing the search out server-side "
                     "— it happens intermittently on large owner-wide "
-                    "searches. Wait a moment and rerun; if it persists, try "
-                    "a lower --limit."
+                    f"searches. Wait a moment and rerun; if it persists, "
+                    f"{advice}."
                 )
             result = attempt.result
             if result.returncode != 0:
                 raise PlateError(
                     f"gh search failed for {error_context}:\n"
-                    f"{result.stderr.strip()}{rate_limit_hint(result.stderr)}"
+                    f"{result.stderr.strip()}"
+                    f"{rate_limit_hint(result.stderr, advice)}"
                 )
             try:
                 payload = json.loads(result.stdout)
