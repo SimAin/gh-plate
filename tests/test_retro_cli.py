@@ -52,7 +52,10 @@ def reviewed_pr(repo: str = "user/toy", number: int = 7) -> dict[str, Any]:
     return {
         "number": number,
         "repository": {"nameWithOwner": repo},
-        "reviews": {"nodes": [{"submittedAt": _iso()}]},
+        "reviews": {
+            "pageInfo": {"hasPreviousPage": False},
+            "nodes": [{"submittedAt": _iso()}],
+        },
     }
 
 
@@ -180,6 +183,9 @@ def test_fetch_reviews_reads_only_the_viewers_own_reviews(monkeypatch) -> None:
     assert f'reviews(author: "user", last: {github.REVIEWS_PER_PR})' in document
     assert "submittedAt" in document  # the record's own timestamp, not the event's
     assert "states:" not in document  # dismissed reviews still count
+    # The clip signal the cap note reads, asked of the reviews connection
+    # itself rather than inferred from a full-looking page.
+    assert "hasPreviousPage" in document
 
 
 def test_fetch_reviews_quotes_the_login_as_a_string_literal(monkeypatch) -> None:
@@ -674,6 +680,25 @@ def test_run_empty_message(monkeypatch, capsys) -> None:
     _stub(monkeypatch)
     assert cli.main(["retro", "--color", "never"]) == 0
     assert "No activity found in the last 14 days." in capsys.readouterr().out
+
+
+def test_run_prints_notes_when_nothing_renders(monkeypatch, capsys) -> None:
+    # A clipped search whose fetched PRs hold no in-window review renders
+    # nothing; the note is the only thing separating "quiet window" from
+    # "we did not look at all of it".
+    _stub(monkeypatch, reviews=([], 1200))
+    assert cli.main(["retro", "--color", "never"]) == 0
+    captured = capsys.readouterr()
+    assert "No activity found in the last 14 days." in captured.out
+    assert "counting 0 of 1200 PRs reviewed" in captured.err
+
+
+def test_run_markdown_prints_notes_when_nothing_renders(monkeypatch, capsys) -> None:
+    _stub(monkeypatch, reviews=([], 1200))
+    assert cli.main(["retro", "--format", "markdown"]) == 0
+    captured = capsys.readouterr()
+    assert "No activity found in the last 14 days." in captured.out
+    assert "counting 0 of 1200 PRs reviewed" in captured.err
 
 
 def test_run_markdown(monkeypatch, capsys) -> None:

@@ -42,6 +42,10 @@ REVIEWS_LIMIT = SEARCH_PER_PAGE * SEARCH_MAX_PAGES  # the same 1000-result cap
 # Reviews read per pull request. The nested connection can't be paginated
 # from the search, so this is a hard ceiling: one pass over a PR submits one
 # review per inline comment, and 50 covers any plausible window's worth.
+# ``last:`` takes the newest, and the connection's own ``hasPreviousPage``
+# says whether it had to leave earlier ones behind — which is what
+# :func:`plate.retro.model.review_cap_note` warns on, rather than inferring
+# the clip from a full-looking page.
 REVIEWS_PER_PR = 50
 
 COMMITS_PER_PAGE = 100
@@ -157,6 +161,7 @@ query($q: String!, $pageSize: Int!, $endCursor: String) {{
         number
         repository {{ nameWithOwner }}
         reviews(author: {login_lit}, last: {REVIEWS_PER_PR}) {{
+          pageInfo {{ hasPreviousPage }}
           nodes {{ submittedAt }}
         }}
       }}
@@ -186,6 +191,9 @@ def fetch_reviews(login: str, since_date: str) -> tuple[list[dict[str, Any]], in
         f"reviewed-by:{login} is:pr updated:>={since_date}",
         REVIEWS_LIMIT,
         "reviews given",
+        # The retro takes no --repo, --mine or --limit: the window is the
+        # only thing a caller can shrink.
+        "use a shorter --days window",
     )
 
 

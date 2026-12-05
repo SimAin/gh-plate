@@ -513,9 +513,12 @@ present, null when it doesn't apply to the view:
   and the array length, not stdout for a sentence.
 - Field names match the model's dataclasses and are meant to be stable:
   `schema` is bumped only if an existing key changes meaning or disappears;
-  new keys may appear without a bump. **`schema: 2`** is the current version —
-  issue `age_days` changed from "days since last update" to "days since the
-  last human move", and reads `null` on a `context: true` row.
+  new keys may appear without a bump. **`schema: 3`** is the current version —
+  a retro `reviews` count is the number of pull requests you reviewed on
+  that day, each counted once per UTC day however many reviews you submitted
+  on it, where schema 2 counted review events from the events feed. Schema 2
+  changed issue `age_days` from "days since last update" to "days since the
+  last human move", which reads `null` on a `context: true` row.
 
 ## Special labels (configuration)
 

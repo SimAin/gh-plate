@@ -421,20 +421,24 @@ def review_cap_note(
     """The per-PR review-cap warning, or None when nothing was clipped.
 
     The search reads at most ``per_pr`` of the newest reviews per pull request
-    and cannot page the nested connection. That only costs a day's mark when a
-    pull request filled the cap *and* every review read still falls inside the
-    window — earlier submissions, on days that would have counted, are then
-    the ones left behind.
+    and cannot page the nested connection. Whether anything was left behind is
+    the connection's own answer — ``hasPreviousPage``, which stays false for a
+    pull request holding exactly ``per_pr`` reviews, so a full page is not by
+    itself evidence of a clip. A real clip only costs a day's mark when every
+    review that *was* read still falls inside the window: the unread ones are
+    older than all of them, so once the oldest read review predates the window
+    they all do, and none of them could have added a day.
     """
     start = window_start(days, now)
     clipped = 0
     for node in nodes:
-        reviews = connection_nodes(node.get("reviews"))
-        if len(reviews) < per_pr:
+        connection = node.get("reviews")
+        page = connection.get("pageInfo") if isinstance(connection, dict) else None
+        if not isinstance(page, dict) or not page.get("hasPreviousPage"):
             continue
         moments = [
             parsed
-            for review in reviews
+            for review in connection_nodes(connection)
             if (parsed := parse_timestamp(review.get("submittedAt"))) is not None
         ]
         if moments and min(moments) >= start:

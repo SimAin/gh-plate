@@ -121,11 +121,12 @@ def run(args: argparse.Namespace, _cfg: config.Config) -> int:
             data={"days": args.days, "sections": sections},
         )
 
+    # The notes print on every path, empty result included: a window that
+    # renders nothing because the caps clipped everything in it is exactly
+    # when the reader needs to be told the count is partial.
     if not sections:
         print(f"No activity found in the last {args.days} days.")
-        return 0
-
-    if args.format == "markdown":
+    elif args.format == "markdown":
         print(render.markdown_table(sections, args.days))
     else:
         print(render.panel(sections, args.days, now, color_enabled(args.color)))

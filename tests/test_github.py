@@ -716,11 +716,46 @@ def test_search_paginated_persistent_502_raises_actionable_error(
         f"{gh.MAX_ATTEMPTS} attempts (page size reduced to 25).\n"
         "That status is GitHub timing the search out server-side "
         "— it happens intermittently on large owner-wide "
-        "searches. Wait a moment and rerun; if it persists, try "
-        "a lower --limit."
+        "searches. Wait a moment and rerun; if it persists, "
+        "narrow the query (--repo, --mine, a smaller --limit)."
     )
     assert len(fake_run.seen) == gh.MAX_ATTEMPTS  # type: ignore[attr-defined]
     assert sleeps == [1.0, 2.0]  # backoff grows; nothing after the last attempt
+
+
+def test_search_paginated_offers_the_callers_own_way_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A view is only helped by flags it has: the retro is bounded by --days
+    # and would be told to shrink a --limit it never accepts.
+    fake_run = _flaky_fake_run(99, "")
+    monkeypatch.setattr(gh, "run_command", fake_run)
+    monkeypatch.setattr(gh.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(gh.PlateError) as excinfo:
+        gh.search_paginated(
+            "QUERY", "q-str", 500, "acme", "use a shorter --days window"
+        )
+
+    assert "if it persists, use a shorter --days window." in str(excinfo.value)
+    assert "--limit" not in str(excinfo.value)
+
+
+def test_search_paginated_rate_limit_hint_uses_the_callers_way_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run(_args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 1, "", "API rate limit exceeded")
+
+    monkeypatch.setattr(gh, "run_command", fake_run)
+
+    with pytest.raises(gh.PlateError) as excinfo:
+        gh.search_paginated(
+            "QUERY", "q-str", 500, "acme", "use a shorter --days window"
+        )
+
+    assert "or use a shorter --days window." in str(excinfo.value)
+    assert "--limit" not in str(excinfo.value)
 
 
 def test_search_paginated_non_transient_failure_does_not_retry(

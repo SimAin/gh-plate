@@ -480,8 +480,13 @@ events predate it, and the note names commits only.
 
 **Consequence:** one more search per run, with its own 1000-result truncation
 note; the nested `reviews` connection cannot be paged from a search, so 50
-reviews are read per PR and a note fires if a PR filled that cap entirely
-inside the window. `--format json` goes to **schema 3**: the reviews channel's
+reviews are read per PR. Whether that cap cost anything is the connection's
+own `hasPreviousPage`, not a full-looking page — a PR holding exactly 50
+reviews reports `false` — and the note fires only when a clipped PR's reviews
+all fall inside the window, since unread reviews are older than every read
+one. The notes print on the empty path too: a window that renders nothing
+because the caps clipped everything in it is when the reader most needs
+telling. `--format json` goes to **schema 3**: the reviews channel's
 `counts` and `total` keep their shape but change meaning (submissions → pull
 requests per day), which is what D15 reserves a bump for. **Accepted limit:**
 whether `reviewed-by:` returns a PR whose only review by you was later

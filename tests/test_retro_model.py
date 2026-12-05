@@ -42,17 +42,25 @@ def reviewed_pr(
     days_ago: list[int],
     repo: str = "acme/widget",
     number: int = 7,
+    clipped: bool = False,
 ) -> dict[str, Any]:
-    """One search node: a pull request with the viewer's reviews on it."""
+    """One search node: a pull request with the viewer's reviews on it.
+
+    ``clipped`` sets the reviews connection's ``hasPreviousPage`` — reviews by
+    this author that ``last:`` could not reach.
+    """
     return {
         "number": number,
         "repository": {"nameWithOwner": repo},
-        "reviews": {"nodes": [{"submittedAt": _iso(day)} for day in days_ago]},
+        "reviews": {
+            "pageInfo": {"hasPreviousPage": clipped},
+            "nodes": [{"submittedAt": _iso(day)} for day in days_ago],
+        },
     }
 
 
 def feed_event(days_ago: int, repo: str = "acme/widget") -> dict[str, Any]:
-    """A plain feed event — the feed now serves commit discovery only."""
+    """A plain feed event — the feed serves commit discovery only."""
     return {
         "type": "PushEvent",
         "repo": {"name": repo},
@@ -555,11 +563,18 @@ def test_two_pre_window_events_do_vouch_for_the_window() -> None:
     assert model.coverage_note(events, 14, NOW, feed_cap=300) is None
 
 
-def test_review_cap_note_warns_when_a_pr_filled_the_cap_inside_the_window() -> None:
-    crowded = reviewed_pr([1] * 3)  # every review read, all in-window
+def test_review_cap_note_warns_when_the_clip_hides_in_window_reviews() -> None:
+    crowded = reviewed_pr([1] * 3, clipped=True)  # every review read in-window
     note = model.review_cap_note([crowded], 14, NOW, per_pr=3)
     assert note is not None
     assert "1 pull request may have earlier review days" in note
+
+
+def test_review_cap_note_silent_when_a_pr_holds_exactly_the_cap() -> None:
+    # A full page is not a clip: the connection reached the author's oldest
+    # review, so there is nothing behind it to miss.
+    full = reviewed_pr([1] * 3, clipped=False)
+    assert model.review_cap_note([full], 14, NOW, per_pr=3) is None
 
 
 def test_review_cap_note_silent_below_the_cap() -> None:
@@ -567,14 +582,21 @@ def test_review_cap_note_silent_below_the_cap() -> None:
 
 
 def test_review_cap_note_silent_when_the_oldest_read_predates_the_window() -> None:
-    # The cap was filled, but it reaches past the window's start, so no
-    # in-window submission can be hiding behind it.
-    reaching = reviewed_pr([1, 2, 20])
+    # Clipped, but the page reaches past the window's start, so no in-window
+    # submission can be hiding behind it.
+    reaching = reviewed_pr([1, 2, 20], clipped=True)
     assert model.review_cap_note([reaching], 14, NOW, per_pr=3) is None
 
 
+def test_review_cap_note_silent_when_the_connection_omits_page_info() -> None:
+    assert model.review_cap_note([{"reviews": {}}], 14, NOW, per_pr=3) is None
+
+
 def test_review_cap_note_counts_each_clipped_pull_request() -> None:
-    nodes = [reviewed_pr([1] * 2, number=1), reviewed_pr([1] * 2, number=2)]
+    nodes = [
+        reviewed_pr([1] * 2, number=1, clipped=True),
+        reviewed_pr([1] * 2, number=2, clipped=True),
+    ]
     note = model.review_cap_note(nodes, 14, NOW, per_pr=2)
     assert note is not None and "2 pull requests" in note
 
